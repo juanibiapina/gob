@@ -42,7 +42,7 @@ KEYBINDINGS:
   Global:
     a         Toggle all directories / current directory
     ?         Show help overlay
-    q         Quit
+    q/esc     Quit
 
 Example:
   gob tui`,

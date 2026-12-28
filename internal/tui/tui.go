@@ -794,7 +794,7 @@ func (m Model) updateModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) updateMain(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
-	case "q", "ctrl+c":
+	case "q", "esc", "ctrl+c":
 		// Close subscription client on quit
 		if m.subClient != nil {
 			m.subClient.Close()
@@ -2453,7 +2453,7 @@ func (m Model) renderHelpModal() string {
 		helpKeyStyle.Render("Other"),
 		"  " + m.renderKey("a", "toggle all dirs"),
 		"  " + m.renderKey("?", "this help"),
-		"  " + m.renderKey("q", "quit"),
+		"  " + m.renderKey("q/esc", "quit"),
 	}
 
 	help := helpDescStyle.Render("\npress esc or ? to close")

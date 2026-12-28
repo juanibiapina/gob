@@ -167,7 +167,7 @@ The TUI has an info bar and five panels:
 | `n` | New job |
 | `1/2/3/4/5` | Switch to panel |
 | `?` | Show all shortcuts |
-| `q` | Quit |
+| `q`/`esc` | Quit |
 
 Process-control keys (`s`/`S`/`r`/`d`) act on the selected job from any panel. The only exception is `d` in the Runs panel, where it deletes the selected run.
 
