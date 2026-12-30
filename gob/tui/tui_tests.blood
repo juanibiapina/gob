@@ -284,6 +284,18 @@ test "a running job with history is drawn with its progress and output" {
     }
 }
 
+test "in a tiny window panels do not write over each other" {
+    let w = Daemon { registry: gob.core.Registry.new("/logs", []), now: 0, events: [], asked: [], answers: [] }
+    let _ = w.serve(.Add { command: ["make", "everything"], workdir: "/w", description: "About", blocked: false, env: [] })
+    let s = State.new("/w", "/home", [])
+    let _ = s.take(.Resized { width: 60, height: 12 }, 0)
+    let _ = w.accept(s.opening())
+    w.settle(mut s)
+    let text = screen_text(s, 60, 12, at(1_000))
+    assert text.contains("About")
+    assert !text.contains("everything")
+}
+
 test "marking rows with the mouse copies them as plain text" {
     let w = Daemon { registry: gob.core.Registry.new("/logs", []), now: 0, events: [], asked: [], answers: [] }
     let _ = w.serve(.Add { command: ["x"], workdir: "/w", description: "", blocked: false, env: [] })
