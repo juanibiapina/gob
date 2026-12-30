@@ -16,7 +16,7 @@ git push origin v1.0.0
 The workflow automatically:
 - Builds binaries for Linux and macOS (amd64, arm64) with `scripts/package`
 - Creates a GitHub release with the binaries and their checksums
-- Updates the formula in juanibiapina/homebrew-taps with `scripts/homebrew-formula`
+- Updates the formula in juanibiapina/homebrew-taps with `scripts/homebrew-formula`, except for pre-releases
 
 Blood has no CI of its own for the macOS amd64 binary, so try that one by hand.
 

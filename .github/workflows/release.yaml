@@ -61,6 +61,8 @@ jobs:
             --title "$GITHUB_REF_NAME" --generate-notes "${prerelease[@]}"
 
       - name: Update the Homebrew formula
+        # Everyone who uses Homebrew gets what is in the formula.
+        if: ${{ !contains(github.ref_name, '-') }}
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
