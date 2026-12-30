@@ -1,0 +1,308 @@
+namespace gob.tui
+
+priv const T0: i64 = 1_790_000_000_000
+
+priv fn at(ms: i64) -> gob.core.Stamp { gob.core.Stamp { unix_ms: T0 + ms } }
+
+priv fn draw_line(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(30) {
+        out.push(["a", "word ", " ", "é", "東", "\u{1b}[31m", "\u{1b}[0m", "👩‍👩‍👧"][t.pick(8)])
+    }
+    out
+}
+
+test "wrapping loses nothing and fits" {
+    verify.property(seed: 21, trials: 400) { mut t =>
+        let line = draw_line(mut t)
+        let width = 2 + t.pick(20)
+        let from: u64 = 0
+        for part in wrap(line, width) {
+            if part.0 != from || columns(plain(line, part.0, part.1)) > width { return false }
+            from = part.1
+        }
+        from == line.len()
+    }
+}
+
+test "a log grows the same whether it arrives whole or in pieces" {
+    verify.property(seed: 22, trials: 300) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(8) { text.push("${draw_line(mut t)}\n") }
+        text.push(draw_line(mut t))
+        let whole = LogPane {}
+        whole.fit(10, 5, t.bool())
+        let pieces = LogPane {}
+        pieces.fit(10, 5, whole.is_wrapping())
+        whole.append(text)
+        let bytes: [u8] = text
+        let from: u64 = 0
+        while from < bytes.len() {
+            let to = std.num.min(from + 1 + t.pick(9), bytes.len())
+            pieces.append(bytes[from..to])
+            from = to
+        }
+        whole.lines == pieces.lines && whole.rows == pieces.rows
+    }
+}
+
+test "only colors survive cleaning, and a carriage return starts over" {
+    assert clean_line("\u{1b}[2K\u{1b}[1Aup\u{1b}[32mgreen\u{1b}[0m") == "up\u{1b}[32mgreen\u{1b}[0m"
+    assert clean_line("10%\r100%\r") == "100%"
+    assert clean_line("a\tb") == "a    b"
+}
+
+test "the cursor of a list is always on an item in view" {
+    verify.property(seed: 23, trials: 300) { mut t =>
+        let l = List {}
+        for _ in 0..20 {
+            let len = t.pick(30)
+            match t.pick(4) { 0 => l.up(len), 1 => l.down(len), 2 => l.go(t.pick(40), len), _ => l.fit(t.pick(12), len) }
+            if l.cursor > 0 && l.cursor >= len { return false }
+            if l.cursor < l.top || l.cursor >= l.top + l.height { return false }
+        }
+        true
+    }
+}
+
+/// A daemon in memory, and a line to it on which nothing arrives at once.
+priv struct Daemon {
+    registry: gob.core.Registry
+    now: i64
+    /// Events on their way to the screen, in order.
+    events: Vec<gob.core.Event>
+    /// Requests not dealt with yet, and answers on their way. Answers may overtake each other and
+    /// the events.
+    asked: Vec<(Purpose, gob.core.Request)>
+    answers: Vec<(Purpose, Result<gob.core.Data, str>)>
+}
+
+priv fn Daemon.publish(mut w: Daemon, mut fx: Vec<gob.core.Effect>) {
+    for e in fx { if e is .Publish(event) { w.events.push(event.clone()) } }
+    fx.clear()
+}
+
+priv fn Daemon.launch(mut w: Daemon, move added: Result<gob.core.Launch, gob.core.Refusal>, mut fx: Vec<gob.core.Effect>) -> Result<gob.core.Data, str> {
+    match move added {
+        .Ok(launch) => match try w.registry.launched(move launch, 100 + (w.now % 1_000).to_u32(), at(w.now), mut fx) {
+            .Ok(id) => .Ok(gob.core.Data { job: (try w.registry.view(id)).ok() }),
+            .Err(r) => .Err("$r"),
+        },
+        .Err(r) => .Err("$r"),
+    }
+}
+
+/// What the daemon would do, with stops that succeed at once.
+priv fn Daemon.serve(mut w: Daemon, request: gob.core.Request) -> Result<gob.core.Data, str> {
+    let fx: Vec<gob.core.Effect> = []
+    let answer: Result<gob.core.Data, str> = match request {
+        .List { workdir } => .Ok(gob.core.Data { jobs: .Some(w.registry.list(workdir)) }),
+        .Runs { job_id } => match try w.registry.runs(job_id, at(w.now)) {
+            .Ok(runs) => .Ok(gob.core.Data { runs: .Some(runs) }),
+            .Err(r) => .Err("$r"),
+        },
+        .Add { command, workdir, description, blocked, .. } => match move (try w.registry.add(command, workdir, description, blocked, at(w.now), w.now.to_u64(), mut fx)) {
+            .Ok(.Start(launch)) => w.launch(.Ok(move launch), mut fx),
+            .Ok(.AlreadyRunning(id)) => .Ok(gob.core.Data { job: (try w.registry.view(id)).ok() }),
+            .Err(r) => .Err("$r"),
+        },
+        .Restart { job_id, .. } => {
+            let _ = try w.registry.stop(job_id, at(w.now), mut fx)
+            w.end(job_id, mut fx)
+            w.launch(try w.registry.start(job_id), mut fx)
+        },
+        .StopRequest { job_id, .. } => match try w.registry.stop(job_id, at(w.now), mut fx) {
+            .Ok(_) => {
+                w.end(job_id, mut fx)
+                .Ok(gob.core.Data { pid: .Some(1) })
+            },
+            .Err(r) => .Err("$r"),
+        },
+        .Remove { job_id } => match try w.registry.remove(job_id, mut fx) { .Ok(_) => .Ok(gob.core.Data {}), .Err(r) => .Err("$r") },
+        .RemoveRun { run_id } => match try w.registry.remove_run(run_id, mut fx) { .Ok(_) => .Ok(gob.core.Data {}), .Err(r) => .Err("$r") },
+        _ => .Err("the screen should not ask this"),
+    }
+    w.publish(mut fx)
+    answer
+}
+
+/// The current run of a job ends, on its own or because it was asked to.
+priv fn Daemon.end(mut w: Daemon, job_id: str, mut fx: Vec<gob.core.Effect>) {
+    let run = (try w.registry.scan_target(job_id)).ok() ?? .None
+    if run is .Some(target) {
+        let _ = w.registry.advance(target.0, .Exited(.Code((w.now % 3).to_u8())), at(w.now), mut fx)
+        let _ = w.registry.advance(target.0, .TreeGone, at(w.now), mut fx)
+    }
+}
+
+/// Takes in what the screen wants. Answers false when it wants something it should not.
+priv fn Daemon.accept(mut w: Daemon, wishes: Vec<Wish>) -> bool {
+    for wish in wishes {
+        match wish {
+            .Ask { purpose, request } => w.asked.push((purpose.clone(), request.clone())),
+            // Events of the old directory are no longer delivered.
+            .Subscribe { .. } => w.events.clear(),
+            .Copy { .. } | .Quit => {},
+        }
+    }
+    true
+}
+
+priv fn draw_key(mut t: std.Tape) -> Key {
+    let letters = "jkgGsSrdnafwHLcJK12345?hl x"
+    match t.pick(8) {
+        0 => .Tab, 1 => .Enter, 2 => .Up, 3 => .Down, 4 => .PageDown,
+        _ => .Char(letters.byte(t.pick(letters.len())).to_u32()),
+    }
+}
+
+/// One thing happens: the user does something, a job ends, or something in flight arrives.
+priv fn Daemon.happen(mut w: Daemon, mut s: State, mut t: std.Tape) {
+    w.now += 500
+    match t.pick(8) {
+        0 | 1 => { let _ = w.accept(s.take(.Pressed(draw_key(mut t)), w.now.to_u64())) },
+        2 => {
+            let what: MouseMove = match t.pick(5) { 0 => .Press, 1 => .Drag, 2 => .Release, 3 => .WheelUp, _ => .WheelDown }
+            let _ = w.accept(s.take(.Mouse { what, x: t.pick(130), y: t.pick(45) }, w.now.to_u64()))
+        },
+        3 => {
+            // Someone else works in the same directories.
+            let fx: Vec<gob.core.Effect> = []
+            if t.bool() {
+                let _ = w.serve(.Add { command: ["job", "${t.pick(4)}"], workdir: if t.bool() { "/w" } else { "/other" }, description: "", blocked: false, env: [] })
+            } else {
+                let ids = w.registry.running_ids("")
+                if ids.len() > 0 { w.end(ids[t.pick(ids.len())], mut fx) }
+                w.publish(mut fx)
+            }
+        },
+        4 => if w.asked.len() > 0 {
+            let next = w.asked.try_remove(t.pick(w.asked.len()))
+            if next is .Some(q) {
+                let answer = w.serve(q.1)
+                w.answers.push((q.0, answer))
+            }
+        },
+        5 => if w.answers.len() > 0 {
+            let next = w.answers.try_remove(t.pick(w.answers.len()))
+            if next is .Some(a) { let _ = w.accept(s.take(.Answered { to: a.0, answer: a.1 }, w.now.to_u64())) }
+        },
+        _ => if w.events.len() > 0 {
+            let next = w.events.try_remove(0)
+            if next is .Some(e) && (s.everywhere || e.job.workdir == s.here) { let _ = w.accept(s.take(.Happened(e), w.now.to_u64())) }
+        },
+    }
+}
+
+/// Everything in flight arrives.
+priv fn Daemon.settle(mut w: Daemon, mut s: State) {
+    for _ in 0..500 {
+        if w.events.try_remove(0) is .Some(e) {
+            if s.everywhere || e.job.workdir == s.here { let _ = w.accept(s.take(.Happened(e), w.now.to_u64())) }
+        } else if w.asked.try_remove(0) is .Some(q) {
+            let answer = w.serve(q.1)
+            w.answers.push((q.0, answer))
+        } else if w.answers.try_remove(0) is .Some(a) {
+            let _ = w.accept(s.take(.Answered { to: a.0, answer: a.1 }, w.now.to_u64()))
+        } else {
+            break
+        }
+    }
+}
+
+/// Whether the screen shows what the daemon knows.
+priv fn agrees(w: Daemon, s: State) -> bool {
+    let want = w.registry.list(s.workdir())
+    if [j.clone() for j in s.jobs] != want { return false }
+    match s.job() {
+        .None => want.len() == 0,
+        .Some(job) => {
+            let runs = w.registry.runs(job.id, at(w.now)) ?? []
+            [(r.id.clone(), r.status.clone(), r.exit_code) for r in s.known_runs()] == [(r.id.clone(), r.status.clone(), r.exit_code) for r in runs]
+        },
+    }
+}
+
+test "once everything has arrived the screen shows the truth, whatever came late" {
+    verify.property(seed: 24, trials: 400) { mut t =>
+        let w = Daemon { registry: gob.core.Registry.new("/logs", []), now: 0, events: [], asked: [], answers: [] }
+        let s = State.new("/w", "/home", [])
+        let grid = terminal.new_grid(120, 40)
+        let _ = s.take(.Resized { width: 120, height: 40 }, 0)
+        let _ = w.accept(s.opening())
+        for _ in 0..60 {
+            w.happen(mut s, mut t)
+            draw(s, mut grid, at(w.now), w.now.to_u64())
+        }
+        w.settle(mut s)
+        agrees(w, s)
+    }
+}
+
+priv fn screen_text(s: State, width: u64, height: u64, now: gob.core.Stamp) -> str {
+    let grid = terminal.new_grid(width, height)
+    draw(s, mut grid, now, 0)
+    let rows: Vec<str> = []
+    for y in 0..height {
+        let row = ""
+        for x in 0..width { if terminal.cell_width(grid, x, y) > 0 { row.push(terminal.cell_text(grid, x, y)) } }
+        rows.push(row.trim().clone())
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+test "a running job with history is drawn with its progress and output" {
+    let w = Daemon { registry: gob.core.Registry.new("/logs", []), now: 0, events: [], asked: [], answers: [] }
+    let add: gob.core.Request = .Add { command: ["make", "test"], workdir: "/home/me/w", description: "All tests", blocked: false, env: [] }
+    let _ = w.serve(add)
+    w.now = 20_000
+    let fx: Vec<gob.core.Effect> = []
+    w.end(w.registry.running_ids("")[0], mut fx)
+    // An exit of 20_000 % 3 is a failure, so run it again to a success.
+    w.now = 30_000
+    let _ = w.serve(add)
+    w.now = 60_000
+    w.end(w.registry.running_ids("")[0], mut fx)
+    w.now = 70_000
+    let _ = w.serve(add)
+    let s = State.new("/home/me/w", "/home/me", [])
+    let _ = s.take(.Resized { width: 100, height: 30 }, 0)
+    let _ = w.accept(s.opening())
+    w.settle(mut s)
+    let _ = s.take(.Logged { stdout: bytes_of("one\n\u{1b}[32mtwo\u{1b}[0m\n"), stderr: std.bytes.Bytes.new() }, 0)
+    let text = screen_text(s, 100, 30, at(85_000))
+    for want in ["gob  ~/w", "[1]─Jobs", " ◉ make test", "Description", "All tests", "[following]", "one", "two", "(no errors)", "~30s", "2 runs"] {
+        assert text.contains(want)
+    }
+}
+
+test "marking rows with the mouse copies them as plain text" {
+    let w = Daemon { registry: gob.core.Registry.new("/logs", []), now: 0, events: [], asked: [], answers: [] }
+    let _ = w.serve(.Add { command: ["x"], workdir: "/w", description: "", blocked: false, env: [] })
+    let s = State.new("/w", "/home", [])
+    let _ = s.take(.Resized { width: 120, height: 40 }, 0)
+    let _ = w.accept(s.opening())
+    w.settle(mut s)
+    let _ = s.take(.Logged { stdout: bytes_of("one\n\u{1b}[32mtwo\u{1b}[0m\nthree\n"), stderr: std.bytes.Bytes.new() }, 0)
+    let _ = s.take(.Mouse { what: .Press, x: 60, y: 3 }, 0)
+    let _ = s.take(.Mouse { what: .Drag, x: 60, y: 2 }, 0)
+    let wishes = s.take(.Mouse { what: .Release, x: 60, y: 2 }, 0)
+    assert wishes == [Wish.Copy { text: "two\nthree", what: "2 line(s)" }]
+}
+
+test "typing a command starts it" {
+    let s = State.new("/w", "/home", ["A=1"])
+    let _ = s.take(.Pressed(.Char('n')), 0)
+    for c in ["echo hii", " x"] { let _ = s.take(.Pasted(c.clone()), 0) }
+    let _ = s.take(.Pressed(.Ctrl('w')), 0)
+    let _ = s.take(.Pressed(.Backspace), 0)
+    let _ = s.take(.Pressed(.Backspace), 0)
+    let wishes = s.take(.Pressed(.Enter), 0)
+    assert wishes == [Wish.Ask { purpose: .Add, request: .Add { command: ["echo", "hi"], workdir: "/w", description: "", blocked: false, env: ["A=1"] } }]
+}

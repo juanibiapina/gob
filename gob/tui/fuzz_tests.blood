@@ -1,0 +1,24 @@
+namespace gob.tui
+
+test "fuzz: logs" (seed: u64, mut t: std.Tape) {
+    let pane = LogPane {}
+    pane.fit(2 + t.pick(40), 1 + t.pick(20), t.bool())
+    let grid = terminal.new_grid(60, 20)
+    for _ in 0..t.pick(6) {
+        let chunk = t.bytes(120)
+        pane.append(chunk.view_of())
+        pane.scroll_to(t.pick(50))
+        for i in 0..pane.rows.len() {
+            let row = pane.rows[i]
+            draw_row(mut grid, 0 - t.pick(9).to_i64(), i % 20, pane.lines[row.line], row, terminal.default_style())
+        }
+    }
+    assert pane.top <= pane.rows.len()
+}
+
+test "fuzz: text fields" (seed: u64, mut t: std.Tape) {
+    let f = Field {}
+    let keys: [Key; 9] = [.Left, .Right, .Backspace, .Delete, .Home, .End, .Ctrl('w'), .Ctrl('u'), .Ctrl('k')]
+    for _ in 0..t.pick(30) { if t.pick(3) == 0 { f.press(keys[t.pick(9)]) } else { f.insert(t.utf8(6)) } }
+    assert f.cursor <= f.text.len() && f.text.is_char_boundary(f.cursor)
+}

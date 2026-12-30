@@ -1,0 +1,35 @@
+/// Speed of what the TUI does most.
+namespace gob.tui
+
+priv fn chatty_log(lines: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines { out.push_str("\u{1b}[32m[$i]\u{1b}[0m compiled src/module_$i.c in ${i % 90}ms\n") }
+    out
+}
+
+/// Taking in 10,000 lines of colored output.
+pub fn bench_log(mut b: std.perf.Bencher) -> u64 {
+    let text = chatty_log(10_000)
+    let acc: u64 = 0
+    while b.step() {
+        let pane = LogPane {}
+        pane.fit(100, 40, false)
+        pane.append(text.view_of())
+        acc = acc.wrapping_add(pane.rows.len())
+    }
+    acc
+}
+
+/// One frame with a full log.
+pub fn bench_frame(mut b: std.perf.Bencher) -> u64 {
+    let s = State.new("/work", "/home/me", [])
+    let _ = s.take(.Resized { width: 200, height: 60 }, 0)
+    let _ = s.take(.Logged { stdout: chatty_log(1_000), stderr: std.bytes.Bytes.new() }, 0)
+    let grid = terminal.new_grid(200, 60)
+    let acc: u64 = 0
+    while b.step() {
+        draw(s, mut grid, gob.core.Stamp { unix_ms: 0 }, 0)
+        acc = acc.wrapping_add(grid.rows)
+    }
+    acc
+}

@@ -27,3 +27,8 @@ test "a broken gobfile says where" {
     let r = try parse("[[job]\n")
     assert r is .Err(e) && "$e".starts_with("line 1: ")
 }
+
+test "fuzz: gobfiles" (seed: u64, mut t: std.Tape) {
+    let r = try parse(if t.bool() { t.utf8(200) } else { "[[job]]\ncommand = ${t.utf8(40)}\nblocked = ${t.ascii(8)}\n" })
+    assert r is .Ok(_) || r is .Err(_)
+}

@@ -1,0 +1,33 @@
+namespace gob.tui
+
+/// The programs that own a clipboard here, best first.
+priv fn clipboard_programs() -> Vec<Vec<str>> needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return [["pbcopy"]] }
+    let out: Vec<Vec<str>> = []
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_) { out.push(["wl-copy"]) }
+    if std.sys.Env.var_non_empty("DISPLAY") is .Some(_) {
+        out.push(["xclip", "-selection", "clipboard"])
+        out.push(["xsel", "--clipboard", "--input"])
+    }
+    out
+}
+
+priv fn pipe_into(program: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program[0])
+    for i in 1..program.len() { std.sys.arg(mut cmd, program[i]) }
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) catch { std.sys.IoError { .. } => return false }
+    let sent = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let exit = std.sys.IoChild.wait(move child) catch { std.sys.IoError { .. } => return false }
+    sent && exit == .Code(0)
+}
+
+/// Puts `text` on a local clipboard. Answers false when there is none to reach, as over SSH; then
+/// the terminal can still be asked.
+priv fn copy_locally(text: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    for program in clipboard_programs() { if pipe_into(program, text) { return true } }
+    false
+}

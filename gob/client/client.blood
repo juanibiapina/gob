@@ -144,6 +144,32 @@ pub fn Client.ask(c: Client, request: gob.core.Request) -> gob.core.Data needs {
     line.answer()?
 }
 
+/// A request on its way, for callers that have other things to do meanwhile.
+pub linear struct Pending { priv line: Line }
+
+/// Sends a request without waiting for the answer.
+pub fn Client.begin(c: Client, request: gob.core.Request) -> Pending needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    let line = Line.open(c.socket)?
+    errdefer line.close()
+    line.say(request.encode())?
+    std.sys.Net.set_nonblocking(line.fd, true) catch { e => fail .Unreachable("$e") }
+    Pending { line: move line }
+}
+
+/// The answer, if it is there.
+pub fn Pending.answer(mut p: Pending) -> Option<Result<gob.core.Data, str>> needs { std.sys.Net } {
+    let line = p.line.next() catch { e => return .Some(.Err("$e")) }
+    match line {
+        .Some(text) => .Some(gob.core.decode_answer(text) catch { e => .Err("failed to decode response: $e") }),
+        .None => .None,
+    }
+}
+
+pub fn Pending.close(move p: Pending) needs { std.sys.Net } {
+    let Pending { line } = move p
+    line.close()
+}
+
 /// Asks for something that comes back as one job.
 pub fn Client.ask_job(c: Client, request: gob.core.Request) -> gob.core.JobView needs { std.sys.Unix, std.sys.Net } fails { Error } {
     c.ask(request)?.job ?? fail .Unreachable("no job in response")
@@ -172,9 +198,12 @@ pub fn Events.close(move e: Events) needs { std.sys.Net } {
 }
 
 /// From now on `next` answers at once, with `None` when nothing has happened.
-pub fn Events.stop_waiting(e: Events) needs { std.sys.Net } fails { Error } {
-    std.sys.Net.set_nonblocking(e.line.fd, true) catch { e => fail .Unreachable("$e") }
+pub fn Events.stop_waiting(stream: Events) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.set_nonblocking(stream.line.fd, true) catch { e => fail .Unreachable("$e") }
 }
+
+/// What to watch to learn that `next` has something.
+pub fn Events.fd(e: Events) -> std.os.BorrowedFd from { e } { e.line.fd.borrow() }
 
 pub fn Events.next(mut e: Events) -> Option<gob.core.Event> needs { std.sys.Net } fails { Error } {
     let line = e.line.next()?

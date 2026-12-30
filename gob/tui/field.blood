@@ -1,0 +1,52 @@
+namespace gob.tui
+
+priv const MAX_FIELD: u64 = 4_096
+
+/// One line of text being typed. `cursor` is a byte offset on a character boundary.
+@derive(Eq, Show)
+pub struct Field { pub text: str = "", pub cursor: u64 = 0 }
+
+pub fn Field.insert(mut f: Field, typed: str) {
+    let line = typed.replace("\r", " ").replace("\n", " ")
+    if f.text.len() + line.len() > MAX_FIELD { return }
+    let next = f.text[0..f.cursor].clone()
+    next.push(line)
+    let cursor = next.len()
+    next.push(f.text[f.cursor..f.text.len()])
+    f.text = next
+    f.cursor = cursor
+}
+
+priv fn cut(mut f: Field, from: u64, to: u64) {
+    let next = f.text[0..from].clone()
+    next.push(f.text[to..f.text.len()])
+    f.text = next
+    f.cursor = from
+}
+
+priv fn before(f: Field) -> u64 { if f.cursor == 0 { 0 } else { f.text.floor_char_boundary(f.cursor - 1) } }
+priv fn after(f: Field) -> u64 { if f.cursor >= f.text.len() { f.text.len() } else { f.text.cluster_at(f.cursor).end } }
+
+priv fn word_before(f: Field) -> u64 {
+    let at = f.cursor
+    while at > 0 && f.text.byte(at - 1) == ' ' { at -= 1 }
+    while at > 0 && f.text.byte(at - 1) != ' ' { at -= 1 }
+    at
+}
+
+/// The editing keys of a shell.
+pub fn Field.press(mut f: Field, key: Key) {
+    match key {
+        .Char(c) => f.insert(std.text.from_scalar(c)),
+        .Backspace | .Ctrl('h') => { let to = f.cursor; cut(mut f, before(f), to) },
+        .Delete | .Ctrl('d') => { let to = after(f); cut(mut f, f.cursor, to) },
+        .Ctrl('w') => { let to = f.cursor; cut(mut f, word_before(f), to) },
+        .Ctrl('u') => { let to = f.cursor; cut(mut f, 0, to) },
+        .Ctrl('k') => { let to = f.text.len(); cut(mut f, f.cursor, to) },
+        .Left | .Ctrl('b') => f.cursor = before(f),
+        .Right | .Ctrl('f') => f.cursor = after(f),
+        .Home | .Ctrl('a') => f.cursor = 0,
+        .End | .Ctrl('e') => f.cursor = f.text.len(),
+        _ => {},
+    }
+}

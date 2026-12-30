@@ -1,0 +1,585 @@
+namespace gob.tui
+
+@derive(Copy, Eq, Show)
+pub enum Panel { Jobs, Ports, Runs, Stdout, Stderr }
+
+/// A key as the user means it.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char(u32), Ctrl(u32)
+    Up, Down, Left, Right, PageUp, PageDown, Home, End, Tab, BackTab, Enter, Escape, Backspace, Delete
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseMove { Press, Drag, Release, WheelUp, WheelDown }
+
+/// Everything that can happen to the screen.
+pub enum Input {
+    Pressed(Key)
+    Pasted(str)
+    Mouse { what: MouseMove, x: u64, y: u64 }
+    Resized { width: u64, height: u64 }
+    Happened(gob.core.Event)
+    Answered { to: Purpose, answer: Result<gob.core.Data, str> }
+    /// New output of the run on show.
+    Logged { stdout: std.bytes.Bytes, stderr: std.bytes.Bytes }
+    Copied { what: str, error: Option<str> }
+}
+
+/// Why the daemon was asked something, which decides what its answer means.
+///
+/// A list also carries how much news there was when it was asked for. If there has been more since,
+/// the answer may be older than what the screen already knows.
+@derive(Eq, Show)
+pub enum Purpose { ListJobs { heard: u64 }, ListRuns { job_id: str, heard: u64 }, Stop { force: bool }, Restart, Remove { job_id: str }, RemoveRun { run_id: str }, Add }
+
+/// What the screen wants done.
+@derive(Eq, Show)
+pub enum Wish {
+    Ask { purpose: Purpose, request: gob.core.Request }
+    /// Hear about another set of directories.
+    Subscribe { workdir: str }
+    Copy { text: str, what: str }
+    Quit
+}
+
+pub enum Modal { Closed, Help, NewJob(Field) }
+
+/// The runs of the selected job.
+@derive(Eq)
+pub enum Runs { Loading, Known(Vec<gob.core.RunView>) }
+
+/// Rows of a log marked with the mouse; `from` is where the button went down.
+@derive(Copy, Eq)
+pub struct Selection { pub panel: Panel, pub from: u64, pub to: u64, pub dragged: bool = false }
+
+pub struct Note { pub text: str, pub is_error: bool, pub until_ms: u64 }
+
+priv const NOTE_MS: u64 = 3_000
+priv const SIDE_STEP: u64 = 4
+priv const WHEEL_STEP: u64 = 3
+
+pub struct State {
+    pub here: str
+    pub home: str
+    pub env: Vec<str>
+    pub everywhere: bool = false
+    pub width: u64 = 80
+    pub height: u64 = 24
+    pub focus: Panel = .Jobs
+    pub modal: Modal = .Closed
+    /// Most recently started first. Blocked jobs are left out, as nothing can be done with them.
+    pub jobs: Vec<gob.core.JobView> = []
+    pub runs: Runs = .Loading
+    pub job_list: List = List {}
+    pub port_list: List = List {}
+    pub run_list: List = List {}
+    pub stdout: LogPane = LogPane {}
+    pub stderr: LogPane = LogPane {}
+    pub follow: bool = true
+    pub wrap: bool = false
+    pub selection: Option<Selection> = .None
+    pub note: Option<Note> = .None
+    /// Goes up whenever the logs start over and must be read from the beginning.
+    pub log_turn: u64 = 0
+    /// How many events have been taken in.
+    priv heard: u64 = 0
+}
+
+pub fn State.new(here: str, home: str, env: Vec<str>) -> State { State { here: here.clone(), home: home.clone(), env: env.clone() } }
+
+/// The directory whose jobs are shown; empty for all.
+pub fn State.workdir(s: State) -> str { if s.everywhere { "" } else { s.here.clone() } }
+
+pub fn State.job(s: State) -> Option<view gob.core.JobView> { s.jobs.get_view(s.job_list.cursor) }
+
+/// The runs of the selected job, latest first; none while they are being fetched.
+pub fn State.known_runs(s: State) -> Vec<gob.core.RunView> {
+    match s.runs { .Known(runs) => runs.clone(), .Loading => [] }
+}
+
+pub fn State.run_count(s: State) -> u64 { match s.runs { .Known(runs) => runs.len(), .Loading => 0 } }
+
+priv fn place_of(runs: Vec<gob.core.RunView>, id: str) -> Option<u64> { runs.find_index { r => r.id == id } }
+
+priv fn put_first<T>(mut items: Vec<T>, move item: T) {
+    items.push(move item)
+    loop (at: u64 = items.len() - 1) {
+        if at == 0 { break }
+        items.swap(at, at - 1)
+        continue(at - 1)
+    }
+}
+
+/// The run whose output is on show.
+pub fn State.run(s: State) -> Option<gob.core.RunView> {
+    match s.runs { .Known(runs) => runs.get_cloned(s.run_list.cursor), .Loading => .None }
+}
+
+/// The selected job's sockets, lowest port first.
+pub fn State.ports(s: State) -> Vec<gob.core.Port> {
+    let .Some(job) = s.job() else { return [] }
+    let ports = job.ports.clone()
+    ports.sort_by { a, b => a.port.cmp(b.port) }
+    ports
+}
+
+/// What to do first: learn what is there.
+pub fn State.opening(s: State) -> Vec<Wish> { [.Subscribe { workdir: s.workdir() }, s.list_jobs()] }
+
+pub fn State.list_jobs(s: State) -> Wish { .Ask { purpose: .ListJobs { heard: s.heard }, request: .List { workdir: s.workdir() } } }
+
+pub fn State.say(mut s: State, text: str, is_error: bool, now_ms: u64) {
+    s.note = .Some(Note { text: text.clone(), is_error, until_ms: now_ms + NOTE_MS })
+}
+
+/// Takes in one thing that happened and answers what should follow from it.
+pub fn State.take(mut s: State, input: Input, now_ms: u64) -> Vec<Wish> {
+    let wishes: Vec<Wish> = match input {
+        .Pressed(key) => s.press(key, now_ms),
+        .Pasted(text) => {
+            if s.modal is .NewJob(_) { s.edit { f => f.insert(text) } }
+            []
+        },
+        .Mouse { what, x, y } => if s.modal is .Closed { s.mouse(what, x, y) } else { [] },
+        .Resized { width, height } => {
+            s.width = width
+            s.height = height
+            []
+        },
+        .Happened(event) => s.hear(event, now_ms),
+        .Answered { to, answer } => s.learn(to, answer, now_ms),
+        .Logged { stdout, stderr } => {
+            s.stdout.append(stdout.view_of())
+            s.stderr.append(stderr.view_of())
+            []
+        },
+        .Copied { what, error } => {
+            match error {
+                .Some(why) => s.say("Failed to copy: $why", true, now_ms),
+                .None => s.say("$what copied to clipboard", false, now_ms),
+            }
+            []
+        },
+    }
+    s.fit()
+    wishes
+}
+
+/// Makes every list and log agree with the size of its panel.
+priv fn State.fit(mut s: State) {
+    let l = s.layout()
+    s.job_list.fit(l.jobs.h.saturating_sub(2), s.jobs.len())
+    s.port_list.fit(l.ports.h.saturating_sub(3), s.ports().len())
+    s.run_list.fit(l.runs.h.saturating_sub(2 + s.run_header_rows()), s.run_count())
+    s.stdout.fit(l.stdout.w.saturating_sub(4), l.stdout.h.saturating_sub(2), s.wrap)
+    s.stderr.fit(l.stderr.w.saturating_sub(4), l.stderr.h.saturating_sub(2), s.wrap)
+    if s.follow {
+        s.stdout.top = s.stdout.bottom()
+        s.stderr.top = s.stderr.bottom()
+    }
+}
+
+/// Rows above the first run: totals, progress if there is any, and a gap.
+pub fn State.run_header_rows(s: State) -> u64 { if s.shows_progress() { 3 } else { 2 } }
+
+pub fn State.shows_progress(s: State) -> bool {
+    match s.job() { .Some(job) => job.status != "stopped" && job.expected_duration_ms > 0, .None => false }
+}
+
+/// Another job is selected: its runs must be fetched before anything of it can be shown.
+priv fn State.changed_job(mut s: State) -> Vec<Wish> {
+    s.runs = .Loading
+    s.run_list = List { height: s.run_list.height }
+    s.port_list = List { height: s.port_list.height }
+    s.changed_run()
+    s.list_runs()
+}
+
+priv fn State.list_runs(s: State) -> Vec<Wish> {
+    match s.job() {
+        .Some(job) => [.Ask { purpose: .ListRuns { job_id: job.id.clone(), heard: s.heard }, request: .Runs { job_id: job.id.clone() } }],
+        .None => [],
+    }
+}
+
+/// Another run is on show; its logs arrive from the start.
+priv fn State.changed_run(mut s: State) {
+    s.follow = true
+    s.selection = .None
+    s.stdout.clear()
+    s.stderr.clear()
+    s.log_turn += 1
+}
+
+priv fn State.select_job(mut s: State, at: u64) -> Vec<Wish> {
+    let before = s.job_list.cursor
+    s.job_list.go(at, s.jobs.len())
+    if s.job_list.cursor == before { [] } else { s.changed_job() }
+}
+
+priv fn State.select_run(mut s: State, at: u64) {
+    let before = s.run_list.cursor
+    s.run_list.go(at, s.run_count())
+    if s.run_list.cursor != before { s.changed_run() }
+}
+
+priv fn State.press(mut s: State, key: Key, now_ms: u64) -> Vec<Wish> {
+    if key == .Ctrl('c') { return [.Quit] }
+    match s.modal {
+        .Closed => s.press_main(key, now_ms),
+        .Help => {
+            if key is .Escape || key == .Char('?') || key == .Char('q') { s.modal = .Closed }
+            []
+        },
+        .NewJob(field) => match key {
+            .Escape => {
+                s.modal = .Closed
+                []
+            },
+            .Enter => {
+                let command = gob.gobfile.split_words(field.text)
+                if command.len() == 0 { return [] }
+                s.modal = .Closed
+                [.Ask { purpose: .Add, request: .Add { command, workdir: s.here.clone(), description: "", blocked: false, env: s.env.clone() } }]
+            },
+            _ => {
+                s.edit { f => f.press(key) }
+                []
+            },
+        },
+    }
+}
+
+/// Changes the text in the new job dialog.
+priv fn State.edit(mut s: State, change: (mut Field) -> ()) {
+    match std.mem.replace(mut s.modal, .Closed) {
+        .NewJob(field) => {
+            change(mut field)
+            s.modal = .NewJob(field)
+        },
+        other => s.modal = other,
+    }
+}
+
+priv const PANELS: [Panel; 5] = [.Jobs, .Ports, .Runs, .Stdout, .Stderr]
+
+pub fn Panel.number(p: Panel) -> u64 { match p { .Jobs => 1, .Ports => 2, .Runs => 3, .Stdout => 4, .Stderr => 5 } }
+
+priv fn State.press_main(mut s: State, key: Key, now_ms: u64) -> Vec<Wish> {
+    match key {
+        .Escape => return [.Quit],
+        .Tab => { s.focus = PANELS[s.focus.number() % 5]; return [] },
+        .BackTab => { s.focus = PANELS[(s.focus.number() + 3) % 5]; return [] },
+        .Char(c) => match c {
+            'q' => return [.Quit],
+            '1' | '2' | '3' | '4' | '5' => { s.focus = PANELS[(c - '1').to_u64()]; return [] },
+            '?' => { s.modal = .Help; return [] },
+            'n' => { s.modal = .NewJob(Field {}); return [] },
+            'a' => {
+                s.everywhere = !s.everywhere
+                s.jobs = []
+                s.job_list = List { height: s.job_list.height }
+                let _ = s.changed_job()
+                return s.opening()
+            },
+            'f' => { s.follow = !s.follow; return [] },
+            'w' => { s.wrap = !s.wrap; return [] },
+            'H' => { s.stdout.scroll_left(SIDE_STEP); s.stderr.scroll_left(SIDE_STEP); return [] },
+            'L' => { s.stdout.scroll_right(SIDE_STEP); s.stderr.scroll_right(SIDE_STEP); return [] },
+            's' | 'S' | 'r' | 'd' => if !(c == 'd' && s.focus is .Runs) { return s.press_lifecycle(c) },
+            _ => {},
+        },
+        _ => {},
+    }
+    match s.focus {
+        .Jobs => match key {
+            .Char('c') => match s.job() {
+                .Some(job) => [.Copy { text: job.command_text(), what: "Command" }],
+                .None => [],
+            },
+            .Char('K') => { s.scroll(.Stdout, -1); [] },
+            .Char('J') => { s.scroll(.Stdout, 1); [] },
+            _ => match list_target(key, s.job_list, s.jobs.len()) { .Some(at) => s.select_job(at), .None => [] },
+        },
+        .Ports => {
+            let len = s.ports().len()
+            if list_target(key, s.port_list, len) is .Some(at) { s.port_list.go(at, len) }
+            []
+        },
+        .Runs => {
+            if key == .Char('d') {
+                return match s.run() {
+                    .Some(run) => if run.status == "stopped" {
+                        [.Ask { purpose: .RemoveRun { run_id: run.id.clone() }, request: .RemoveRun { run_id: run.id.clone() } }]
+                    } else {
+                        []
+                    },
+                    .None => [],
+                }
+            }
+            if list_target(key, s.run_list, s.run_count()) is .Some(at) { s.select_run(at) }
+            []
+        },
+        .Stdout | .Stderr => {
+            s.press_log(s.focus, key)
+            []
+        },
+    }
+}
+
+/// Where a key moves a list's cursor to.
+priv fn list_target(key: Key, l: List, len: u64) -> Option<u64> {
+    match key {
+        .Up | .Char('k') => .Some(l.cursor.saturating_sub(1)),
+        .Down | .Char('j') => .Some(l.cursor + 1),
+        .Home | .Char('g') => .Some(0),
+        .End | .Char('G') => .Some(len),
+        .PageUp => .Some(l.cursor.saturating_sub(l.height)),
+        .PageDown => .Some(l.cursor + l.height),
+        _ => .None,
+    }
+}
+
+/// Stopping, killing, restarting and removing work from every panel.
+priv fn State.press_lifecycle(mut s: State, c: u32) -> Vec<Wish> {
+    let .Some(job) = s.job() else { return [] }
+    let id = job.id.clone()
+    let status = job.status.clone()
+    match c {
+        's' | 'S' => {
+            let force = c == 'S'
+            if status == "stopped" || (status == "stopping" && !force) { return [] }
+            // Shown at once; the daemon's own news follows.
+            s.jobs[s.job_list.cursor].status = "stopping"
+            [.Ask { purpose: .Stop { force }, request: .StopRequest { job_id: id, force } }]
+        },
+        'r' => [.Ask { purpose: .Restart, request: .Restart { job_id: id, env: s.env.clone() } }],
+        _ => if status == "stopped" {
+            [.Ask { purpose: .Remove { job_id: id.clone() }, request: .Remove { job_id: id } }]
+        } else {
+            []
+        },
+    }
+}
+
+/// Moves a log by `rows`. Leaving the end stops following it, and coming back starts again.
+priv fn State.scroll(mut s: State, panel: Panel, rows: i64) {
+    let at = if panel is .Stderr { s.stderr.top } else { s.stdout.top }
+    let to = if rows < 0 { at.saturating_sub((-rows).to_u64()) } else { at + rows.to_u64() }
+    if panel is .Stderr { s.stderr.scroll_to(to) } else { s.stdout.scroll_to(to) }
+    s.follow = rows > 0 && (if panel is .Stderr { s.stderr.is_at_bottom() } else { s.stdout.is_at_bottom() }) || (rows > 0 && s.follow)
+}
+
+priv fn State.press_log(mut s: State, panel: Panel, key: Key) {
+    let (height, len): (u64, u64) = if panel is .Stderr { (s.stderr.height, s.stderr.rows.len()) } else { (s.stdout.height, s.stdout.rows.len()) }
+    match key {
+        .Up | .Char('k') => s.scroll(panel, -1),
+        .Down | .Char('j') => s.scroll(panel, 1),
+        .PageUp => s.scroll(panel, -height.to_i64()),
+        .PageDown | .Char(' ') => s.scroll(panel, height.to_i64()),
+        .Ctrl('u') => s.scroll(panel, -(height / 2).to_i64()),
+        .Ctrl('d') => s.scroll(panel, (height / 2).to_i64()),
+        .Home | .Char('g') => s.scroll(panel, -len.to_i64()),
+        .End | .Char('G') => s.scroll(panel, len.to_i64()),
+        .Left | .Char('h') => if panel is .Stderr { s.stderr.scroll_left(SIDE_STEP) } else { s.stdout.scroll_left(SIDE_STEP) },
+        .Right | .Char('l') => if panel is .Stderr { s.stderr.scroll_right(SIDE_STEP) } else { s.stdout.scroll_right(SIDE_STEP) },
+        _ => {},
+    }
+}
+
+/// The row of a log at screen row `y`, if it shows one there.
+priv fn State.log_row(s: State, panel: Panel, y: u64) -> Option<u64> {
+    let l = s.layout()
+    let area = if panel is .Stderr { l.stderr } else { l.stdout }
+    let (top, height, len): (u64, u64, u64) = if panel is .Stderr {
+        (s.stderr.top, s.stderr.height, s.stderr.rows.len())
+    } else {
+        (s.stdout.top, s.stdout.height, s.stdout.rows.len())
+    }
+    if y <= area.y || y > area.y + height { return .None }
+    let row = top + y - area.y - 1
+    if row < len { .Some(row) } else { .None }
+}
+
+priv fn State.mouse(mut s: State, what: MouseMove, x: u64, y: u64) -> Vec<Wish> {
+    let l = s.layout()
+    let panel = l.panel_at(x, y)
+    match what {
+        .WheelUp | .WheelDown => {
+            let .Some(p) = panel else { return [] }
+            let key: Key = if what is .WheelUp { .Up } else { .Down }
+            match p {
+                .Jobs => match list_target(key, s.job_list, s.jobs.len()) { .Some(at) => s.select_job(at), .None => [] },
+                .Runs => {
+                    if list_target(key, s.run_list, s.run_count()) is .Some(at) { s.select_run(at) }
+                    []
+                },
+                .Ports => {
+                    let len = s.ports().len()
+                    if list_target(key, s.port_list, len) is .Some(at) { s.port_list.go(at, len) }
+                    []
+                },
+                .Stdout | .Stderr => {
+                    s.scroll(p, if what is .WheelUp { -WHEEL_STEP.to_i64() } else { WHEEL_STEP.to_i64() })
+                    []
+                },
+            }
+        },
+        .Press => {
+            s.selection = .None
+            let .Some(p) = panel else { return [] }
+            s.focus = p
+            match p {
+                .Jobs => {
+                    let row = (y - l.jobs.y).checked_sub(1) ?? return []
+                    let at = s.job_list.top + row
+                    if row < s.job_list.height && at < s.jobs.len() { s.select_job(at) } else { [] }
+                },
+                .Ports => {
+                    let row = (y - l.ports.y).checked_sub(2) ?? return []
+                    let len = s.ports().len()
+                    if row < s.port_list.height && s.port_list.top + row < len { s.port_list.go(s.port_list.top + row, len) }
+                    []
+                },
+                .Runs => {
+                    let row = (y - l.runs.y).checked_sub(1 + s.run_header_rows()) ?? return []
+                    let at = s.run_list.top + row
+                    if row < s.run_list.height && at < s.run_count() { s.select_run(at) }
+                    []
+                },
+                .Stdout | .Stderr => {
+                    // The panel grows when it gets the focus, so look where it is now.
+                    s.fit()
+                    if s.log_row(p, y) is .Some(row) { s.selection = .Some(Selection { panel: p, from: row, to: row }) }
+                    []
+                },
+            }
+        },
+        .Drag => {
+            if s.selection is .Some(marked) {
+                if s.log_row(marked.panel, y) is .Some(row) { s.selection = .Some(Selection { to: row, dragged: true, ..marked }) }
+            }
+            []
+        },
+        .Release => {
+            let .Some(marked) = std.mem.take(mut s.selection) else { return [] }
+            if !marked.dragged { return [] }
+            let (first, last) = marked.range()
+            let text = std.text.join(selected_rows(if marked.panel is .Stderr { s.stderr } else { s.stdout }, first, last), "\n")
+            [.Copy { text, what: "${last - first + 1} line(s)" }]
+        },
+    }
+}
+
+/// The marked rows in order.
+pub fn Selection.range(m: Selection) -> (u64, u64) { (std.num.min(m.from, m.to), std.num.max(m.from, m.to)) }
+
+priv fn selected_rows(p: LogPane, first: u64, last: u64) -> Vec<str> {
+    [plain(p.lines[p.rows[i].line], p.rows[i].from, p.rows[i].to) for i in first..std.num.min(last + 1, p.rows.len())]
+}
+
+/// Where job `id` is in the list.
+priv fn State.job_at(s: State, id: str) -> Option<u64> { s.jobs.find_index { job => job.id == id } }
+
+/// Follows the daemon's news.
+priv fn State.hear(mut s: State, event: gob.core.Event, now_ms: u64) -> Vec<Wish> {
+    s.heard += 1
+    let job = event.job
+    let selected = match s.job() { .Some(j) => j.id.clone(), .None => "" }
+    match event.kind {
+        .JobAdded => {
+            if job.blocked || s.job_at(job.id) is .Some(_) { return [] }
+            put_first(mut s.jobs, job.clone())
+            // A new job is what the user wants to see.
+            s.job_list = List { height: s.job_list.height }
+            return s.changed_job()
+        },
+        .JobRemoved => {
+            let .Some(at) = s.job_at(job.id) else { return [] }
+            let _ = s.jobs.try_remove(at)
+            let cursor = s.job_list.cursor
+            s.job_list.go(if cursor > at { cursor - 1 } else { cursor }, s.jobs.len())
+            return if selected == job.id { s.changed_job() } else { [] }
+        },
+        .JobStarted => if s.job_at(job.id) is .Some(at) {
+            // Up to the top, taking the selection along if it was there.
+            let _ = s.jobs.try_remove(at)
+            put_first(mut s.jobs, job.clone())
+            let to = s.job_at(selected) ?? 0
+            s.job_list.go(to, s.jobs.len())
+        },
+        _ => if s.job_at(job.id) is .Some(at) {
+            if job.blocked { return [s.list_jobs()] }
+            s.jobs[at] = job.clone()
+        },
+    }
+    if event.kind is .JobStopFailed { s.say("Stop failed: ${job.stop_error}", true, now_ms) }
+    if job.id == selected && event.run is .Some(run) { s.hear_run(event.kind, run) }
+    []
+}
+
+/// News about a run of the selected job.
+priv fn State.hear_run(mut s: State, kind: gob.core.EventKind, run: gob.core.RunView) {
+    let .Known(old) = s.runs else { return }
+    let runs = old.clone()
+    let shown = match s.run() { .Some(r) => r.id, .None => "" }
+    match kind {
+        .RunStarted => {
+            if runs.any({ r => r.id == run.id }) { return }
+            put_first(mut runs, run.clone())
+            s.runs = .Known(runs)
+            // Whoever watched the latest run goes on watching the latest run.
+            if s.run_list.cursor == 0 { s.changed_run() } else { s.run_list.go(s.run_list.cursor + 1, s.run_count()) }
+        },
+        .RunRemoved => {
+            runs.retain { r => r.id != run.id }
+            s.runs = .Known(runs)
+            s.run_list.go(place_of(s.known_runs(), shown) ?? s.run_list.cursor, s.run_count())
+            if shown == run.id { s.changed_run() }
+        },
+        _ => {
+            for i in 0..runs.len() { if runs[i].id == run.id { runs[i] = run.clone() } }
+            s.runs = .Known(runs)
+        },
+    }
+}
+
+/// Makes sense of an answer from the daemon.
+priv fn State.learn(mut s: State, to: Purpose, answer: Result<gob.core.Data, str>, now_ms: u64) -> Vec<Wish> {
+    let data = match answer {
+        .Ok(data) => data,
+        .Err(why) => {
+            let doing = match to {
+                .ListJobs { .. } => "list jobs", .ListRuns { .. } => "list runs", .Stop { .. } => "stop", .Restart => "restart"
+                .Remove { .. } => "remove", .RemoveRun { .. } => "remove run", .Add => "add",
+            }
+            s.say("Failed to $doing: $why", true, now_ms)
+            // Something is not as it looks on the screen.
+            return if to is .ListJobs { .. } { [] } else { [s.list_jobs()] }
+        },
+    }
+    let about = match data.job { .Some(job) => "${job.id} (PID ${job.pid})", .None => "" }
+    match to {
+        .ListJobs { heard } => {
+            if heard != s.heard { return [s.list_jobs()] }
+            let selected = match s.job() { .Some(j) => j.id.clone(), .None => "" }
+            s.jobs = [job.clone() for job in data.jobs ?? [] if !job.blocked]
+            s.job_list.go(s.job_at(selected) ?? s.job_list.cursor, s.jobs.len())
+            let now_selected = match s.job() { .Some(j) => j.id.clone(), .None => "" }
+            return if now_selected == selected && s.runs is .Known(_) { [] } else { s.changed_job() }
+        },
+        .ListRuns { job_id, heard } => if s.job() is .Some(job) && job.id == job_id {
+            if heard != s.heard { return s.list_runs() }
+            s.runs = .Known(match data.runs { .Some(runs) => runs.clone(), .None => [] })
+            s.run_list.go(s.run_list.cursor, s.run_count())
+            s.changed_run()
+        },
+        .Stop { force } => s.say("${if force { "Killing" } else { "Stopping" }} PID ${data.pid ?? 0}", false, now_ms),
+        .Restart => s.say("Restarted $about", false, now_ms),
+        .Remove { job_id } => s.say("Removed $job_id", false, now_ms),
+        .RemoveRun { run_id } => s.say("Removed run $run_id", false, now_ms),
+        .Add => s.say("Started $about", false, now_ms),
+    }
+    []
+}

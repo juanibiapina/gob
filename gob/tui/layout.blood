@@ -1,0 +1,53 @@
+namespace gob.tui
+
+/// A rectangle of the screen, in cells.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+/// Where everything is. Drawing and the mouse both go by this.
+@derive(Eq, Show)
+pub struct Layout {
+    pub info: Area
+    pub jobs: Area
+    /// Only there when the selected job has a description.
+    pub about: Option<Area>
+    pub ports: Area
+    pub runs: Area
+    pub stdout: Area
+    pub stderr: Area
+    pub status: Area
+}
+
+pub fn Area.contains(a: Area, x: u64, y: u64) -> bool { x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h }
+
+pub fn State.layout(s: State) -> Layout {
+    let height = std.num.max(s.height.saturating_sub(1), 8)
+    let left = std.num.clamp(s.width * 40 / 100, 40, 60)
+    let right = s.width.saturating_sub(left)
+    let about: u64 = match s.job() { .Some(job) => if job.description.is_empty() { 0 } else { 3 }, .None => 0 }
+    let info = Area { x: 0, y: 0, w: left, h: 3 }
+    let rest = height.saturating_sub(3 + about)
+    let ports = std.num.max(rest * 20 / 100, 4)
+    let runs = std.num.max(rest * 30 / 100, 5)
+    let jobs = Area { x: 0, y: 3, w: left, h: rest.saturating_sub(ports + runs) }
+    let below = jobs.y + jobs.h
+    let errors = std.num.max(height * (if s.focus is .Stderr { 80 } else { 20 }) / 100, 4)
+    Layout {
+        info, jobs
+        about: if about == 0 { .None } else { .Some(Area { x: 0, y: below, w: left, h: about }) }
+        ports: Area { x: 0, y: below + about, w: left, h: ports }
+        runs: Area { x: 0, y: below + about + ports, w: left, h: runs }
+        stdout: Area { x: left, y: 0, w: right, h: height - errors }
+        stderr: Area { x: left, y: height - errors, w: right, h: errors }
+        status: Area { x: 0, y: height, w: s.width, h: 1 }
+    }
+}
+
+pub fn Layout.panel_at(l: Layout, x: u64, y: u64) -> Option<Panel> {
+    if l.jobs.contains(x, y) { return .Some(.Jobs) }
+    if l.ports.contains(x, y) { return .Some(.Ports) }
+    if l.runs.contains(x, y) { return .Some(.Runs) }
+    if l.stdout.contains(x, y) { return .Some(.Stdout) }
+    if l.stderr.contains(x, y) { return .Some(.Stderr) }
+    .None
+}

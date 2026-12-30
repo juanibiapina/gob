@@ -2,7 +2,7 @@
 namespace gob.cli
 
 /// What commands touch.
-pub bundle World = { gob.daemon.World, gob.client.World }
+pub bundle World = { gob.daemon.World, gob.client.World, gob.tui.World }
 
 priv fn unreachable(e: gob.client.Error) -> Failure { Failure { why: "failed to connect to daemon: $e" } }
 priv fn refusal(e: gob.client.Error) -> Failure { Failure { why: "$e" } }
@@ -86,7 +86,7 @@ pub fn execute(command: Command) -> u8 needs { World } fails { Failure } {
             let stopped = ask(connect()?, .Stop { job_id: id.clone(), force })?
             print("${if force { "Force stopped" } else { "Stopped" }} job $id (PID ${stopped.pid ?? 0})\n")?
         },
-        .Tui => fail Failure { why: "the TUI is not here yet" },
+        .Tui => gob.tui.show(gob.paths.Paths.find()) catch { gob.tui.Trouble { why } => fail Failure { why } },
         .Daemon { foreground } => daemon(foreground)?,
         .Completion { shell } => print("${completion_script(shell)}\n")?,
         .Complete { words } => complete(words)?,
