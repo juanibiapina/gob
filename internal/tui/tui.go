@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juanibiapina/gob/internal/workspace"
+
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -195,7 +197,7 @@ func New() Model {
 	h := help.New()
 	h.ShowAll = true
 
-	cwd, _ := os.Getwd()
+	cwd, _ := workspace.Getwd()
 	env := os.Environ()
 
 	return Model{
@@ -2518,7 +2520,7 @@ func formatDuration(d time.Duration) string {
 
 // Start starts the TUI
 func Start() error {
-	cwd, _ := os.Getwd()
+	cwd, _ := workspace.Getwd()
 	env := os.Environ()
 
 	// Read gobfile

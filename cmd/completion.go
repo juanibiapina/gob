@@ -1,8 +1,9 @@
 package cmd
 
 import (
-	"os"
 	"strings"
+
+	"github.com/juanibiapina/gob/internal/workspace"
 
 	"github.com/juanibiapina/gob/internal/daemon"
 	"github.com/spf13/cobra"
@@ -16,7 +17,7 @@ func completeJobIDs(cmd *cobra.Command, args []string, toComplete string) ([]str
 	}
 
 	// Get current workdir for filtering
-	workdir, err := os.Getwd()
+	workdir, err := workspace.Getwd()
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveError
 	}

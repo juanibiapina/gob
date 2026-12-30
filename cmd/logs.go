@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/juanibiapina/gob/internal/workspace"
+
 	"github.com/juanibiapina/gob/internal/daemon"
 	"github.com/juanibiapina/gob/internal/tail"
 	"github.com/spf13/cobra"
@@ -89,7 +91,7 @@ func logsDumpJob(jobID string) error {
 }
 
 func logsDumpAll() error {
-	cwd, err := os.Getwd()
+	cwd, err := workspace.Getwd()
 	if err != nil {
 		return fmt.Errorf("failed to get current directory: %w", err)
 	}
@@ -178,7 +180,7 @@ func logsFollowJob(jobID string) error {
 }
 
 func logsFollowAll() error {
-	cwd, err := os.Getwd()
+	cwd, err := workspace.Getwd()
 	if err != nil {
 		return fmt.Errorf("failed to get current directory: %w", err)
 	}

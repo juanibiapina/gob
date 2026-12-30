@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/juanibiapina/gob/internal/workspace"
+
 	"github.com/juanibiapina/gob/internal/daemon"
 	"github.com/juanibiapina/gob/internal/tui"
 	"github.com/spf13/cobra"
@@ -104,7 +106,7 @@ Exit codes:
 		}
 
 		// Get current working directory
-		cwd, err := os.Getwd()
+		cwd, err := workspace.Getwd()
 		if err != nil {
 			return fmt.Errorf("failed to get current directory: %w", err)
 		}
