@@ -1,0 +1,341 @@
+namespace gob.tui
+
+/// Why the screen closed on its own.
+pub struct Trouble { pub why: str }
+
+/// What showing the screen touches.
+pub bundle World = { gob.client.World, std.sys.Signals, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+
+/// How often a live log is looked at, and a finished one.
+priv const LIVE_MS: u64 = 100
+priv const STILL_MS: u64 = 1_000
+/// How often an outstanding answer is looked for.
+priv const ANSWER_MS: u64 = 10
+priv const RETRY_MS: u64 = 250
+
+/// A question whose answer is awaited while the screen goes on.
+priv linear struct Question { purpose: Purpose, pending: gob.client.Pending }
+
+/// Where reading the logs of the run on show has got to.
+@derive(Copy)
+priv struct Reading { turn: u64 = 0, stdout: u64 = 0, stderr: u64 = 0 }
+
+priv linear struct Session {
+    client: gob.client.Client
+    state: State
+    events: Option<gob.client.Events>
+    questions: Vec<Question>
+    reading: Reading
+    /// When to try to subscribe again.
+    retry_at: Option<u64>
+    over: Option<str>
+}
+
+priv fn ticks_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn now() -> gob.core.Stamp needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    gob.core.Stamp { unix_ms: t.ns / 1_000_000, offset_s: std.sys.Clock.zone_offset(t) ?? 0 }
+}
+
+/// Shows the jobs of the working directory until the user leaves. Jobs the project's gobfile says to
+/// start run for as long as the screen is open.
+pub fn show(paths: gob.paths.Paths) needs { World } fails { Trouble } {
+    let here = gob.paths.workdir() catch { e => fail Trouble { why: "failed to get current directory: $e" } }
+    let gobfile = try gob.gobfile.read(here)
+    let declared = match gobfile { .Ok(entries) => entries.clone(), .Err(_) => [] }
+    let client = gob.client.Client.connect(paths) catch {
+        gob.client.Error.VersionMismatch { daemon } => fail Trouble {
+            why: "Version mismatch: daemon=$daemon, TUI=${gob.core.VERSION}\nRun 'gob shutdown' to stop the daemon, then restart the TUI."
+        },
+        e => fail Trouble { why: "failed to connect to daemon: $e" },
+    }
+    // Opened first, so a closed terminal window still stops what the gobfile started.
+    let signals = std.sys.Signals.open([.Hup, .Term, .Int]) catch { e => fail Trouble { why: "$e" } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let env = gob.client.environment()
+    start_declared(client, declared, here, env)
+    let state = State.new(here, std.sys.Fs.resolve(home) ?? home, env)
+    if gobfile is .Err(e) { state.say(".config/gobfile.toml: $e", true, ticks_ms()) }
+    let ended = try run(client.clone(), move state, signals)
+    stop_declared(client, declared, here)
+    signals.close() catch { std.sys.IoError { .. } => {} }
+    if ended is .Err(e) { fail e }
+}
+
+priv fn start_declared(client: gob.client.Client, entries: Vec<gob.gobfile.Entry>, here: str, env: Vec<str>) needs { World } {
+    for e in entries {
+        let command = e.words()
+        if command.len() == 0 { continue }
+        let workdir = here.clone()
+        let description = e.description.clone()
+        let request: gob.core.Request = match e.policy {
+            .Autostart => .Add { command, workdir, description, blocked: false, env: env.clone() },
+            .Manual => .Create { command, workdir, description, blocked: false },
+            .Blocked => .Create { command, workdir, description, blocked: true },
+        }
+        // One job that cannot start is no reason to hide the others.
+        let _ = try client.ask(request)
+    }
+}
+
+/// Stops what `start_declared` started. All are asked first, so they end side by side.
+priv fn stop_declared(client: gob.client.Client, entries: Vec<gob.gobfile.Entry>, here: str) needs { World } {
+    if !client.is_served() { return }
+    let ids: Vec<str> = []
+    for job in client.list(here) ?? [] {
+        if job.status == "stopped" { continue }
+        for e in entries { if e.policy is .Autostart && e.words() == job.command { ids.push(job.id.clone()) } }
+    }
+    for id in ids { let _ = try client.ask(.StopRequest { job_id: id.clone(), force: false }) }
+    for id in ids { let _ = try client.ask(.Stop { job_id: id.clone(), force: false }) }
+}
+
+priv fn run(move client: gob.client.Client, move state: State, signals: std.sys.SignalWatcher) needs { World } fails { Trouble } {
+    let host = terminal.Host.open()
+    if !host.is_tty() {
+        let _ = host.close()
+        fail Trouble { why: "gob tui needs a terminal" }
+    }
+    let wake = terminal.WakeChannel.open()
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let s = Session { client, state: move state, events: .None, questions: Vec.new_linear(), reading: Reading {}, retry_at: .None, over: .None }
+    let _ = s.state.take(.Resized { width: size.ws_col.to_u64(), height: size.ws_row.to_u64() }, ticks_ms())
+    s.grant(s.state.opening(), mut host)
+    s.loop_until_over(mut host, mut screen, wake, signals)
+    let why = s.over.clone().unwrap_or("")
+    s.close()
+    terminal.WakeChannel.close(move wake)
+    let _ = host.close()
+    if !why.is_empty() { fail Trouble { why } }
+}
+
+priv fn Session.close(move s: Session) needs { World } {
+    let Session { client: _, state: _, events, questions, reading: _, retry_at: _, over: _ } = move s
+    if move events is .Some(e) { e.close() }
+    questions.drain_with { move q => drop_question(move q) }
+}
+
+priv fn drop_question(move q: Question) needs { std.sys.Net } {
+    let Question { purpose: _, pending } = move q
+    pending.close()
+}
+
+priv fn Session.loop_until_over(mut s: Session, mut host: terminal.Host, mut screen: terminal.Screen, wake: terminal.WakeChannel, signals: std.sys.SignalWatcher)
+    needs { World }
+{
+    let input: [u8; 4096] = [0u8; 4096]
+    let frame: u64 = 0
+    while s.over is .None {
+        draw(s.state, mut screen.grid, now(), ticks_ms())
+        frame += 1
+        let bytes = screen.present(frame)
+        if !host.show(mut screen, bytes) { break }
+
+        let events_fd: i32 = match s.events { .Some(e) => e.fd().raw_fd(), .None => -1 }
+        let ready = wake.wait_host(mut host, events_fd, s.patience_ns(screen))
+        if ready < 0 { break }
+        let got: u64 = 0
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            let size = host.size()
+            screen.fit(size.ws_col, size.ws_row)
+            s.happen(.Resized { width: size.ws_col.to_u64(), height: size.ws_row.to_u64() }, mut host)
+        }
+        if (ready & terminal.WAIT_INPUT) != 0 {
+            let n = host.read(std.sys.Clock.now() + 1, mut input)
+            if n < 0 { break }
+            got = n.to_u64()
+            screen.keys_from_host(host)
+        }
+        // Without input too: a lone Escape is only told from a longer key once time has passed.
+        loop {
+            let event = screen.read_event(input[0..got])
+            if event is .None { break }
+            if input_of(event, screen) is .Some(what) { s.happen(what, mut host) }
+        }
+        s.hear(mut host)
+        s.collect_answers(mut host)
+        s.read_logs(mut host)
+        if told_to_leave(signals) { break }
+    }
+}
+
+priv fn told_to_leave(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }
+    got is .Some(_)
+}
+
+/// How long nothing needs doing.
+priv fn Session.patience_ns(s: Session, screen: terminal.Screen) -> i64 needs { std.sys.Clock } {
+    let live = match s.state.run() { .Some(run) => run.status != "stopped", .None => false }
+    let ms: u64 = if s.questions.len() > 0 { ANSWER_MS } else if live || s.reading.turn != s.state.log_turn { LIVE_MS } else { STILL_MS }
+    if s.retry_at is .Some(at) { ms = std.num.min(ms, at.saturating_sub(ticks_ms())) }
+    let now_ns = std.sys.Clock.now()
+    let due = screen.wait_deadline(now_ns + ms * 1_000_000)
+    std.num.max(due.saturating_sub(now_ns), 1).to_i64()
+}
+
+priv fn Session.happen(mut s: Session, input: Input, mut host: terminal.Host) needs { World } {
+    let wishes = s.state.take(input, ticks_ms())
+    s.grant(wishes, mut host)
+}
+
+/// Does what the screen wants.
+priv fn Session.grant(mut s: Session, wishes: Vec<Wish>, mut host: terminal.Host) needs { World } {
+    for w in wishes {
+        match w {
+            .Quit => s.over = .Some(""),
+            .Ask { purpose, request } => match move (try s.client.begin(request)) {
+                .Ok(pending) => s.questions.push_linear(Question { purpose: purpose.clone(), pending: move pending }),
+                .Err(e) => s.happen(.Answered { to: purpose.clone(), answer: .Err("$e") }, mut host),
+            },
+            .Subscribe { workdir } => s.subscribe(workdir),
+            .Copy { text, what } => {
+                if !copy_locally(text) { let _ = host.write(terminal.clip_seq(text)) }
+                s.happen(.Copied { what: what.clone(), error: .None }, mut host)
+            },
+        }
+    }
+}
+
+priv fn Session.hang_up(mut s: Session) needs { std.sys.Net } {
+    if std.mem.replace(mut s.events, .None) is .Some(old) { old.close() }
+}
+
+priv fn Session.listen_to(mut s: Session, move events: gob.client.Events) needs { std.sys.Net } {
+    if std.mem.replace(mut s.events, .Some(move events)) is .Some(old) { old.close() }
+}
+
+priv fn Session.subscribe(mut s: Session, workdir: str) needs { World } {
+    s.hang_up()
+    s.retry_at = .None
+    match move (try s.client.subscribe(workdir)) {
+        .Ok(events) => {
+            let quiet = try events.stop_waiting()
+            s.listen_to(move events)
+            if quiet is .Err(_) { s.lose_events() }
+        },
+        .Err(_) => s.lose_events(),
+    }
+}
+
+/// The stream ended. A daemon that is still there cut us off for falling behind; without one there
+/// is nothing left to show.
+priv fn Session.lose_events(mut s: Session) needs { World } {
+    s.hang_up()
+    if s.client.is_served() {
+        s.retry_at = .Some(ticks_ms() + RETRY_MS)
+    } else {
+        s.over = .Some("Daemon stopped. Please restart the TUI.")
+    }
+}
+
+priv fn Session.next_event(mut s: Session) -> Result<Option<gob.core.Event>, gob.client.Error> needs { std.sys.Net } {
+    let .Some(events) = std.mem.replace(mut s.events, .None) else { return .Ok(.None) }
+    let news = try events.next()
+    s.listen_to(move events)
+    news
+}
+
+priv fn Session.hear(mut s: Session, mut host: terminal.Host) needs { World } {
+    if s.retry_at is .Some(at) && ticks_ms() >= at {
+        let workdir = s.state.workdir()
+        s.subscribe(workdir)
+        // Whatever happened in between was missed.
+        if s.events is .Some(_) { s.grant([s.state.list_jobs()], mut host) }
+    }
+    loop {
+        match s.next_event() {
+            .Ok(.Some(event)) => s.happen(.Happened(event), mut host),
+            .Ok(.None) => break,
+            .Err(_) => {
+                s.lose_events()
+                break
+            },
+        }
+    }
+}
+
+priv fn Session.collect_answers(mut s: Session, mut host: terminal.Host) needs { World } {
+    let i: u64 = 0
+    while i < s.questions.len() {
+        let .Some(answer) = s.questions[i].pending.answer() else { i += 1; continue }
+        if s.questions.try_remove(i) is .Some(done) {
+            let Question { purpose, pending } = move done
+            pending.close()
+            s.happen(.Answered { to: purpose, answer }, mut host)
+        }
+    }
+}
+
+/// Passes on what the logs on show have gained.
+priv fn Session.read_logs(mut s: Session, mut host: terminal.Host) needs { World } {
+    let .Some(run) = s.state.run() else { return }
+    if s.reading.turn != s.state.log_turn {
+        s.reading = Reading { turn: s.state.log_turn, stdout: tail_start(run.stdout_path), stderr: tail_start(run.stderr_path) }
+    }
+    let stdout = read_on(run.stdout_path, s.reading.stdout)
+    let stderr = read_on(run.stderr_path, s.reading.stderr)
+    s.reading.stdout += stdout.len()
+    s.reading.stderr += stderr.len()
+    if stdout.len() + stderr.len() > 0 { s.happen(.Logged { stdout, stderr }, mut host) }
+}
+
+/// Only the end of a huge log is shown; `gob stdout` has all of it.
+priv const MAX_LOG: u64 = 8 * 1024 * 1024
+
+priv fn tail_start(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.len.saturating_sub(MAX_LOG), .None => 0 }
+}
+
+priv fn read_on(path: str, from: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return out }
+    defer std.sys.Fs.close_quiet(move fd)
+    while true {
+        let n = std.sys.Fs.read_at(fd, from + out.len(), 256 * 1024, mut out) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    out
+}
+
+/// What a terminal event means here, if anything.
+priv fn input_of(event: terminal.Event, screen: terminal.Screen) -> Option<Input> {
+    match event {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            .Some(.Pressed(key_of(code, mods)?))
+        },
+        .Mouse { kind, button, col, row, .. } => {
+            let what: MouseMove = match kind {
+                terminal.MOUSE_PRESS => if button == 0 { .Press } else { return .None },
+                terminal.MOUSE_DRAG => .Drag,
+                terminal.MOUSE_RELEASE => .Release,
+                terminal.MOUSE_SCROLL_UP => .WheelUp,
+                terminal.MOUSE_SCROLL_DOWN => .WheelDown,
+                _ => return .None,
+            }
+            .Some(.Mouse { what, x: col.to_u64(), y: row.to_u64() })
+        },
+        .Paste { span } => .Some(.Pasted(std.text.from_utf8_lossy(screen.rx.view_span(span)))),
+        .Resize { cols, rows, .. } => .Some(.Resized { width: cols.to_u64(), height: rows.to_u64() }),
+        _ => .None,
+    }
+}
+
+/// The keys that are not characters.
+priv const NAMED_KEYS: [(u32, Key); 12] = [
+    (terminal.KEY_ENTER, .Enter), (terminal.KEY_ESCAPE, .Escape), (terminal.KEY_BACKSPACE, .Backspace), (terminal.KEY_DELETE, .Delete),
+    (terminal.KEY_UP, .Up), (terminal.KEY_DOWN, .Down), (terminal.KEY_LEFT, .Left), (terminal.KEY_RIGHT, .Right),
+    (terminal.KEY_PAGE_UP, .PageUp), (terminal.KEY_PAGE_DOWN, .PageDown), (terminal.KEY_HOME, .Home), (terminal.KEY_END, .End),
+]
+
+priv fn key_of(code: u32, mods: u8) -> Option<Key> {
+    if code == terminal.KEY_TAB { return .Some(if (mods & terminal.MOD_SHIFT) != 0 { .BackTab } else { .Tab }) }
+    for named in NAMED_KEYS { if named.0 == code { return .Some(named.1) } }
+    // Below the blank and in the private use area are keys that type nothing.
+    if code < 32 || (code >= 0xE000 && code < 0xF900) || code > 0x10FFFF { return .None }
+    let held = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    if held == 0 { .Some(.Char(code)) } else if held == terminal.MOD_CTRL { .Some(.Ctrl(code)) } else { .None }
+}

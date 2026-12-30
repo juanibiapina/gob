@@ -1,0 +1,17 @@
+/// The full-screen view of a directory's jobs. `State` turns input into wishes and `draw` turns it
+/// into cells, both without touching anything; `show` connects them to a terminal and the daemon.
+Package {
+    name: "gob.tui"
+    caps: [.Clock, .Env, .Fs, .Net, .Process]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ansi", source: .Blood, caps: [] }
+        Dep { name: "gob.client", caps: [.Clock, .Env, .Fs, .Net, .Process] }
+        Dep { name: "gob.core", caps: [] }
+        Dep { name: "gob.gobfile", caps: [.Fs] }
+        Dep { name: "gob.paths", caps: [.Env, .Fs, .Process] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

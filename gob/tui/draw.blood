@@ -1,0 +1,460 @@
+namespace gob.tui
+
+/// The terminal's own sixteen colors, so gob follows the user's theme.
+priv const RED: terminal.Color = .Ansi { idx: 1 }
+priv const GREEN: terminal.Color = .Ansi { idx: 2 }
+priv const YELLOW: terminal.Color = .Ansi { idx: 3 }
+priv const BLUE: terminal.Color = .Ansi { idx: 4 }
+priv const MAGENTA: terminal.Color = .Ansi { idx: 5 }
+priv const CYAN: terminal.Color = .Ansi { idx: 6 }
+priv const WHITE: terminal.Color = .Ansi { idx: 7 }
+priv const GRAY: terminal.Color = .Ansi { idx: 8 }
+priv const BRIGHT: terminal.Color = .Ansi { idx: 15 }
+priv const MARKED: terminal.Color = .Palette { idx: 238 }
+
+priv fn ink(color: terminal.Color) -> terminal.Style { terminal.style_fg(color) }
+priv fn strong(color: terminal.Color) -> terminal.Style { terminal.style_full(color, .Default, terminal.ATTR_BOLD) }
+priv fn on(style: terminal.Style, back: terminal.Color) -> terminal.Style { terminal.style_full(style.fg, back, style.attr) }
+
+/// A pen inside one panel: writes left to right on a row and never past the edge.
+@derive(Copy)
+priv struct Pen { x: u64, y: u64, end: u64, back: terminal.Color = .Default }
+
+priv fn Pen.write(mut p: Pen, mut g: terminal.Grid, text: str, style: terminal.Style) {
+    if p.x >= p.end || text.is_empty() { return }
+    p.x = terminal.put_str_clipped(mut g, p.x, p.y, p.end - p.x, text, if p.back is .Default { style } else { on(style, p.back) })
+}
+
+/// `text` in exactly `width` columns, shortened with `…` or filled with blanks.
+pub fn fitted(text: str, width: u64) -> str {
+    let out = shortened(text, width)
+    for _ in columns(out)..width { out.push(" ") }
+    out
+}
+
+pub fn shortened(text: str, width: u64) -> str {
+    if columns(text) <= width { return text.clone() }
+    if width == 0 { return "" }
+    let end: u64 = 0
+    let used: u64 = 0
+    while end < text.len() {
+        let next = text.cluster_at(end).end
+        let wide = columns(text[end..next])
+        if used + wide > width - 1 { break }
+        used += wide
+        end = next
+    }
+    "${text[0..end]}…"
+}
+
+/// A duration as a glance needs it: whole units, nothing smaller than a second.
+pub fn brief(ms: u64) -> str {
+    let s = ms / 1_000
+    if s == 0 { return "<1s" }
+    if s < 60 { return "${s}s" }
+    let (big, unit, small, small_unit): (u64, str, u64, str) = if s < 3_600 { (s / 60, "m", s % 60, "s") } else { (s / 3_600, "h", s / 60 % 60, "m") }
+    if small == 0 { "$big$unit" } else { "$big$unit$small$small_unit" }
+}
+
+pub fn brief_ago(ms: u64) -> str {
+    let m = ms / 60_000
+    if m == 0 { return "just now" }
+    if m < 60 { return "$m min ago" }
+    if m < 24 * 60 { return "${m / 60} hr ago" }
+    let days = m / (24 * 60)
+    if days == 1 { "1 day ago" } else { "$days days ago" }
+}
+
+priv fn ms_since(stamp: str, now: gob.core.Stamp) -> u64 {
+    match (try gob.core.Stamp.parse(stamp)).ok() { .Some(then) => then.until(now), .None => 0 }
+}
+
+/// The sign for how a run or job stands, and its color.
+priv fn mark(status: str, exit: Option<u8>) -> (str, terminal.Style) {
+    match status {
+        "running" => ("◉", strong(GREEN)),
+        "stopping" => ("…", strong(GREEN)),
+        _ => match exit {
+            .Some(code) => if code == 0 { ("✓", ink(GREEN)) } else { ("✗", ink(RED)) },
+            .None => ("◼", ink(GRAY)),
+        },
+    }
+}
+
+priv fn inside(a: Area, row: u64) -> Pen { Pen { x: a.x + 2, y: a.y + 1 + row, end: a.x + a.w.saturating_sub(2) } }
+
+priv fn frame(mut g: terminal.Grid, a: Area, style: terminal.Style) {
+    if a.w >= 2 && a.h >= 2 { terminal.draw_box(mut g, terminal.rect(a.x, a.y, a.w, a.h), .Rounded, style) }
+}
+
+priv fn panel(mut g: terminal.Grid, a: Area, which: Panel, title: str, focus: Panel) {
+    let is_active = which == focus
+    let color = if is_active { YELLOW } else { BLUE }
+    frame(mut g, a, ink(color))
+    let words = if is_active { strong(color) } else { ink(color) }
+    let pen = Pen { x: a.x + 2, y: a.y, end: a.x + a.w.saturating_sub(1) }
+    pen.write(mut g, "[${which.number()}]", words)
+    pen.write(mut g, "─", ink(color))
+    pen.write(mut g, title, words)
+}
+
+/// Paints the whole screen.
+pub fn draw(s: State, mut g: terminal.Grid, now: gob.core.Stamp, now_ms: u64) {
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    let l = s.layout()
+    draw_info(s, mut g, l.info)
+    draw_jobs(s, mut g, l.jobs)
+    if l.about is .Some(a) {
+        frame(mut g, a, ink(BLUE))
+        let pen = Pen { x: a.x + 2, y: a.y, end: a.x + a.w }
+        pen.write(mut g, "Description", ink(BLUE))
+        if s.job() is .Some(job) {
+            let line = inside(a, 0)
+            line.write(mut g, shortened(job.description, line.end - line.x), terminal.default_style())
+        }
+    }
+    draw_ports(s, mut g, l.ports)
+    draw_runs(s, mut g, l.runs, now)
+    draw_log(s, mut g, l.stdout, .Stdout, now)
+    draw_log(s, mut g, l.stderr, .Stderr, now)
+    draw_status(s, mut g, l.status, now_ms)
+    match s.modal {
+        .Closed => {},
+        .Help => draw_help(s, mut g),
+        .NewJob(field) => draw_new_job(s, mut g, field),
+    }
+}
+
+priv fn draw_info(s: State, mut g: terminal.Grid, a: Area) {
+    frame(mut g, a, ink(BLUE))
+    let pen = inside(a, 0)
+    pen.write(mut g, "gob", strong(YELLOW))
+    let version = gob.core.VERSION
+    let place = if s.everywhere {
+        "all directories"
+    } else if s.here == s.home || s.here.starts_with("${s.home}/") {
+        "~${s.here[s.home.len()..s.here.len()]}"
+    } else {
+        s.here.clone()
+    }
+    pen.x += 2
+    let room = (pen.end - pen.x).saturating_sub(columns(version) + 1)
+    pen.write(mut g, fitted(place, room), ink(WHITE))
+    pen.x += 1
+    pen.write(mut g, version, ink(WHITE))
+}
+
+priv fn draw_jobs(s: State, mut g: terminal.Grid, a: Area) {
+    panel(mut g, a, .Jobs, "Jobs", s.focus)
+    if s.jobs.len() == 0 {
+        let pen = inside(a, 0)
+        pen.write(mut g, "No jobs. Press 'n' to start one.", ink(GRAY))
+        return
+    }
+    let (from, to) = s.job_list.shown(s.jobs.len())
+    for i in from..to {
+        let job = s.jobs[i]
+        let pen = inside(a, i - from)
+        if i == s.job_list.cursor { fill(mut g, mut pen, GRAY) }
+        let (sign, style) = mark(job.status, job.exit_code)
+        pen.write(mut g, " ", style)
+        pen.write(mut g, sign, readable(style, pen.back))
+        pen.write(mut g, " ", style)
+        if job.exit_code is .Some(code) && code != 0 { pen.write(mut g, "($code) ", ink(RED)) }
+        let text = if job.status == "stopping" { "stopping: ${job.command_text()}" } else { job.command_text() }
+        pen.write(mut g, shortened(text.replace("\n", " "), pen.end - pen.x), terminal.default_style())
+    }
+}
+
+/// Gray signs would vanish on the gray of a selected row.
+priv fn readable(style: terminal.Style, back: terminal.Color) -> terminal.Style {
+    if back is .Default || style.fg != GRAY { style } else { ink(WHITE) }
+}
+
+/// Gives the pen's row a background, up to the panel's edge.
+priv fn fill(mut g: terminal.Grid, mut pen: Pen, back: terminal.Color) {
+    pen.back = back
+    if pen.end > pen.x { terminal.clear_rect(mut g, terminal.rect(pen.x, pen.y, pen.end - pen.x, 1), terminal.style_fg_bg(.Default, back)) }
+}
+
+priv fn draw_ports(s: State, mut g: terminal.Grid, a: Area) {
+    let title = match s.job() { .Some(job) => "Ports: ${job.id}", .None => "Ports" }
+    panel(mut g, a, .Ports, title, s.focus)
+    let pen = inside(a, 0)
+    let .Some(job) = s.job() else { return pen.write(mut g, "No job selected", ink(GRAY)) }
+    if job.status == "stopped" { return pen.write(mut g, "Job is not running", ink(GRAY)) }
+    let ports = s.ports()
+    if ports.len() == 0 { return pen.write(mut g, "No open ports", ink(GRAY)) }
+    pen.write(mut g, "${fitted("PORT", 6)} ${fitted("PROTO", 6)} ${fitted("ADDRESS", 15)} PID", ink(GRAY))
+    let (from, to) = s.port_list.shown(ports.len())
+    for i in from..to {
+        let p = ports[i]
+        let row = inside(a, i - from + 1)
+        if i == s.port_list.cursor && s.focus is .Ports { fill(mut g, mut row, GRAY) }
+        row.write(mut g, " ${fitted("${p.port}", 5)}  ${fitted(p.protocol, 6)}  ${fitted(p.address, 15)}  ${p.pid}", terminal.default_style())
+    }
+}
+
+priv fn draw_runs(s: State, mut g: terminal.Grid, a: Area, now: gob.core.Stamp) {
+    let title = match s.job() { .Some(job) => "Runs: ${job.id}", .None => "Runs" }
+    panel(mut g, a, .Runs, title, s.focus)
+    let pen = inside(a, 0)
+    let .Some(job) = s.job() else { return pen.write(mut g, "No job selected", ink(GRAY)) }
+    if s.runs is .Loading { return pen.write(mut g, "Loading...", ink(GRAY)) }
+    let runs = s.known_runs()
+    if runs.len() == 0 { return pen.write(mut g, "No runs yet", ink(GRAY)) }
+    let rate = (job.success_rate.value + 0.5).to_u64()
+    pen.write(mut g, "${job.run_count} runs | $rate% success | avg: ${brief(job.avg_duration_ms)}", ink(GRAY))
+    if s.shows_progress() { draw_progress(mut g, inside(a, 1), job, ms_since(job.started_at, now)) }
+
+    let width = std.num.max((pen.end - inside(a, 0).x).saturating_sub(7), 9)
+    let id_width = std.num.max(width * 30 / 100, 3)
+    let time_width = std.num.max(width * 35 / 100, 3)
+    let (from, to) = s.run_list.shown(runs.len())
+    for i in from..to {
+        let run = runs[i]
+        let row = inside(a, i - from + s.run_header_rows())
+        if i == s.run_list.cursor && s.focus is .Runs { fill(mut g, mut row, GRAY) }
+        let (sign, style) = mark(run.status, run.exit_code)
+        // A failure shows its code, lined up on the right.
+        let code = match run.exit_code { .Some(c) => if c == 0 { sign.clone() } else { "$c" }, .None => sign.clone() }
+        let cell = if run.exit_code is .Some(c) && c != 0 { "${fitted("", 3 - code.len())}$code" } else { fitted(code, 3) }
+        let took = if run.status == "stopped" { run.duration_ms } else { ms_since(run.started_at, now) }
+        row.write(mut g, " ", style)
+        row.write(mut g, cell, readable(style, row.back))
+        row.write(mut g, " ${fitted(run.id, id_width)}", ink(MAGENTA))
+        row.write(mut g, " ${fitted(brief_ago(ms_since(run.started_at, now)), time_width)}", ink(CYAN))
+        row.write(mut g, " ${brief(took)}", ink(CYAN))
+    }
+}
+
+/// How far a running job is: up to its typical duration, then through the time it may still take.
+priv fn draw_progress(mut g: terminal.Grid, pen: Pen, job: gob.core.JobView, elapsed: u64) {
+    let typical = job.expected_duration_ms
+    let upper = std.num.max(job.expected_upper_duration_ms, typical)
+    let info = if upper == typical {
+        "${brief(elapsed)} / ~${brief(typical)}"
+    } else if elapsed >= upper {
+        "${brief(elapsed)}, longer than usual"
+    } else {
+        "${brief(elapsed)} / ~${brief(typical)} (up to ${brief(upper)})"
+    }
+    let bar = std.num.max((pen.end - pen.x).saturating_sub(columns(info) + 1), 10)
+    let first = bar * typical / upper
+    let filled = std.num.min(bar * std.num.min(elapsed, upper) / upper, bar)
+    let p = pen
+    for i in 0..bar {
+        let done = i < filled
+        let (sign, color): (str, terminal.Color) = if i < first {
+            if done { ("▓", GREEN) } else { ("▒", GRAY) }
+        } else if done { ("█", YELLOW) } else { ("░", GRAY) }
+        p.write(mut g, sign, ink(color))
+    }
+    p.write(mut g, " $info", ink(GRAY))
+}
+
+priv fn draw_log(s: State, mut g: terminal.Grid, a: Area, which: Panel, now: gob.core.Stamp) {
+    let is_error = which is .Stderr
+    let title = if is_error { "stderr" } else { "stdout" }
+    if !is_error && s.job() is .Some(job) {
+        match s.run() {
+            .Some(run) => title.push(": ${run.id} ${standing(run.status, run.exit_code, if run.status == "stopped" { run.duration_ms } else { ms_since(run.started_at, now) })}"),
+            .None => title.push(": ${job.id}"),
+        }
+    }
+    if s.job() is .Some(_) && s.follow { title.push(" [following]") }
+    if s.wrap { title.push(" [wrap]") }
+    panel(mut g, a, which, title, s.focus)
+    if a.w < 5 || a.h < 3 { return }
+
+    let pane = if is_error { s.stderr } else { s.stdout }
+    let first = inside(a, 0)
+    if s.job() is .None {
+        if !is_error { first.write(mut g, "No job selected", ink(GRAY)) }
+        return
+    }
+    if pane.rows.len() == 0 { return first.write(mut g, if is_error { "(no errors)" } else { "(no output yet)" }, ink(GRAY)) }
+    terminal.push_clip(mut g, terminal.rect(a.x + 2, a.y + 1, a.w - 4, a.h - 2))
+    for i in 0..pane.height {
+        if pane.top + i >= pane.rows.len() { break }
+        let at = pane.top + i
+        let row = pane.rows[at]
+        let x = (a.x + 2).to_i64() - pane.left.to_i64()
+        let marked = match s.selection {
+            .Some(m) => m.panel == which && at >= m.range().0 && at <= m.range().1,
+            .None => false,
+        }
+        let y = a.y + 1 + i
+        if marked {
+            let _ = terminal.put_str_signed(mut g, x, y.to_i64(), plain(pane.lines[row.line], row.from, row.to), terminal.style_fg_bg(BRIGHT, MARKED))
+        } else {
+            draw_row(mut g, x, y, pane.lines[row.line], row, if is_error { ink(YELLOW) } else { terminal.default_style() })
+        }
+    }
+    terminal.pop_clip(mut g)
+}
+
+priv fn standing(status: str, exit: Option<u8>, took_ms: u64) -> str {
+    match status {
+        "running" => "◉ ${brief(took_ms)}",
+        "stopping" => "… stopping",
+        _ => match exit {
+            .Some(code) => if code == 0 { "✓ ${brief(took_ms)}" } else { "✗ $code ${brief(took_ms)}" },
+            .None => "◼",
+        },
+    }
+}
+
+/// Writes one row of a log in the log's own colors.
+priv fn draw_row(mut g: terminal.Grid, x: i64, y: u64, line: str, row: Row, base: terminal.Style) {
+    let style = base
+    // Colors carry over from the part of the line that is on the rows above.
+    for p in pieces(line, 0, row.from) { if p is .Color { from, to } { style = recolor(style, base, line[from + 2..to - 1]) } }
+    let at = x
+    for p in pieces(line, row.from, row.to) {
+        match p {
+            .Text { from, to } => at = terminal.put_str_signed(mut g, at, y.to_i64(), line[from..to], style),
+            .Color { from, to } => style = recolor(style, base, line[from + 2..to - 1]),
+        }
+    }
+}
+
+/// Applies the numbers of a color sequence (SGR) to a style.
+pub fn recolor(old: terminal.Style, base: terminal.Style, codes: str) -> terminal.Style {
+    let n: Vec<u64> = [std.num.parse_u64(c) ?? 0 for c in codes.replace(":", ";").split(";")]
+    let st = old
+    let i: u64 = 0
+    while i < n.len() {
+        let c = n[i]
+        i += 1
+        if c == 0 { st = base }
+        else if c == 1 { st.attr = terminal.attr_with(st.attr, terminal.ATTR_BOLD) }
+        else if c == 2 { st.attr = terminal.attr_with(st.attr, terminal.ATTR_DIM) }
+        else if c == 3 { st.attr = terminal.attr_with(st.attr, terminal.ATTR_ITALIC) }
+        else if c == 4 { st.attr = terminal.attr_with(st.attr, terminal.ATTR_UNDERLINE) }
+        else if c == 7 { st.attr = terminal.attr_with(st.attr, terminal.ATTR_REVERSE) }
+        else if c == 9 { st.attr = terminal.attr_with(st.attr, terminal.ATTR_STRIKE) }
+        else if c == 22 { st.attr = terminal.attr_without(terminal.attr_without(st.attr, terminal.ATTR_BOLD), terminal.ATTR_DIM) }
+        else if c == 23 { st.attr = terminal.attr_without(st.attr, terminal.ATTR_ITALIC) }
+        else if c == 24 { st.attr = terminal.attr_without(st.attr, terminal.ATTR_UNDERLINE) }
+        else if c == 27 { st.attr = terminal.attr_without(st.attr, terminal.ATTR_REVERSE) }
+        else if c == 29 { st.attr = terminal.attr_without(st.attr, terminal.ATTR_STRIKE) }
+        else if c >= 30 && c <= 37 { st.fg = .Ansi { idx: (c - 30).to_u8() } }
+        else if c == 39 { st.fg = base.fg }
+        else if c >= 40 && c <= 47 { st.bg = .Ansi { idx: (c - 40).to_u8() } }
+        else if c == 49 { st.bg = base.bg }
+        else if c >= 90 && c <= 97 { st.fg = .Ansi { idx: (c - 82).to_u8() } }
+        else if c >= 100 && c <= 107 { st.bg = .Ansi { idx: (c - 92).to_u8() } }
+        else if c == 38 || c == 48 {
+            let color: Option<terminal.Color> = if i + 1 < n.len() && n[i] == 5 {
+                i += 2
+                .Some(.Palette { idx: (n[i - 1] & 0xFF).to_u8() })
+            } else if i + 3 < n.len() && n[i] == 2 {
+                i += 4
+                .Some(terminal.rgb((n[i - 3] & 0xFF).to_u8(), (n[i - 2] & 0xFF).to_u8(), (n[i - 1] & 0xFF).to_u8()))
+            } else {
+                .None
+            }
+            let .Some(picked) = color else { return st }
+            if c == 38 { st.fg = picked } else { st.bg = picked }
+        }
+    }
+    st
+}
+
+priv fn hints(focus: Panel) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = match focus {
+        .Jobs => [("↑↓", "navigate"), ("s", "stop"), ("S", "kill"), ("r", "restart"), ("d", "delete"), ("c", "copy"), ("n", "new")
+            ("H/L", "scroll log"), ("w", "wrap"), ("a", "all dirs")],
+        .Ports => [("↑↓", "navigate"), ("g/G", "first/last"), ("s/S", "stop/kill"), ("r", "restart"), ("d", "delete")
+            ("H/L", "scroll log"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
+        .Runs => [("↑↓", "select run"), ("g/G", "first/last"), ("s/S", "stop/kill"), ("r", "restart"), ("d", "delete run")
+            ("H/L", "scroll log"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
+        .Stdout | .Stderr => [("↑↓", "scroll"), ("h/l", "left/right"), ("g/G", "top/bottom"), ("s/S", "stop/kill"), ("r", "restart")
+            ("d", "delete"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
+    }
+    out.push(("?", "help"))
+    out.push(("q", "quit"))
+    out
+}
+
+priv fn draw_status(s: State, mut g: terminal.Grid, a: Area, now_ms: u64) {
+    let pen = Pen { x: 1, y: a.y, end: a.w }
+    if s.note is .Some(note) && now_ms < note.until_ms {
+        return pen.write(mut g, note.text.replace("\n", " "), strong(if note.is_error { RED } else { GREEN }))
+    }
+    for h in hints(s.focus) {
+        pen.write(mut g, h.0, ink(YELLOW))
+        pen.write(mut g, " ${h.1} ", ink(WHITE))
+    }
+}
+
+/// An empty box in the middle of the screen. Answers the area inside it.
+priv fn dialog(s: State, mut g: terminal.Grid, width: u64, height: u64) -> Area {
+    let w = std.num.min(width + 6, s.width)
+    let h = std.num.min(height + 4, s.height)
+    let a = Area { x: (s.width - w) / 2, y: (s.height - h) / 2, w, h }
+    terminal.clear_rect(mut g, terminal.rect(a.x, a.y, a.w, a.h), terminal.default_style())
+    frame(mut g, a, ink(YELLOW))
+    Area { x: a.x + 3, y: a.y + 2, w: w.saturating_sub(6), h: h.saturating_sub(4) }
+}
+
+priv fn draw_new_job(s: State, mut g: terminal.Grid, field: Field) {
+    let a = dialog(s, mut g, 54, 5)
+    let title = Pen { x: a.x, y: a.y, end: a.x + a.w }
+    title.write(mut g, "Start New Job", strong(YELLOW))
+    let line = Pen { x: a.x, y: a.y + 2, end: a.x + a.w }
+    line.write(mut g, "> ", terminal.default_style())
+    let start = line.x
+    let room = line.end.saturating_sub(start)
+    if room == 0 { return }
+    if field.text.is_empty() {
+        line.write(mut g, "command args...", ink(GRAY))
+        terminal.set_cursor(mut g, start, line.y, true)
+    } else {
+        // The end of a long command stays in view while typing.
+        let at = columns(field.text[0..field.cursor])
+        let hidden = (at + 1).saturating_sub(room)
+        terminal.push_clip(mut g, terminal.rect(start, line.y, room, 1))
+        let _ = terminal.put_str_signed(mut g, start.to_i64() - hidden.to_i64(), line.y.to_i64(), field.text, terminal.default_style())
+        terminal.pop_clip(mut g)
+        terminal.set_cursor(mut g, start + at - hidden, line.y, true)
+    }
+    let help = Pen { x: a.x, y: a.y + 4, end: a.x + a.w }
+    help.write(mut g, "enter: start • esc: cancel", ink(WHITE))
+}
+
+priv const HELP: [(str, [(str, str); 7]); 4] = [
+    ("Navigation", [("↑/k ↓/j", "move cursor"), ("g/G", "first/last"), ("tab", "switch panel"), ("1-5", "panels"), ("", ""), ("", ""), ("", "")]),
+    ("Job Actions (any panel)", [("s", "stop (SIGTERM)"), ("S", "kill (SIGKILL)"), ("r", "restart"), ("d", "delete stopped"), ("c", "copy command"), ("n", "new job"), ("", "")]),
+    ("Log Viewer", [("↑/k ↓/j", "scroll vertical"), ("h/l", "scroll horizontal"), ("H/L", "scroll log (any panel)"), ("pgup/pgdn", "page scroll"), ("g/G", "top/bottom"), ("f", "toggle follow"), ("w", "toggle wrap")]),
+    ("Other", [("a", "toggle all dirs"), ("?", "this help"), ("q/esc", "quit"), ("", ""), ("", ""), ("", ""), ("", "")]),
+]
+
+priv fn draw_help(s: State, mut g: terminal.Grid) {
+    let a = dialog(s, mut g, 41, 31)
+    let y = a.y
+    let write = Pen { x: a.x, y, end: a.x + a.w }
+    write.write(mut g, "Keyboard Shortcuts", strong(YELLOW))
+    y += 2
+    for section in HELP {
+        if y >= a.y + a.h { return }
+        let head = Pen { x: a.x, y, end: a.x + a.w }
+        head.write(mut g, section.0, ink(YELLOW))
+        y += 1
+        for entry in section.1 {
+            if entry.0.is_empty() { continue }
+            if y >= a.y + a.h { return }
+            let line = Pen { x: a.x + 2, y, end: a.x + a.w }
+            line.write(mut g, entry.0, ink(YELLOW))
+            line.write(mut g, " ${entry.1}", ink(WHITE))
+            y += 1
+        }
+        y += 1
+    }
+    if y < a.y + a.h {
+        let end = Pen { x: a.x, y, end: a.x + a.w }
+        end.write(mut g, "press esc or ? to close", ink(WHITE))
+    }
+}

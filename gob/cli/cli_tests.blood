@@ -1,0 +1,79 @@
+namespace gob.cli
+
+priv const WORDS: [str; 24] = [
+    "add", "run", "list", "logs", "runs", "delete", "stop", "signal", "ports", "help", "completion", "bash", "abc", "--", "-"
+    "--all", "-a", "--json", "--force", "-f", "-fa", "--follow=false", "--help", "--description",
+]
+
+priv fn draw_words(mut t: std.Tape) -> Vec<str> { t.vec<str>(5) { mut t => if t.pick(8) == 0 { t.utf8(6) } else { WORDS[t.pick(24)].clone() } } }
+
+test "every command line is understood or refused with a reason" {
+    verify.property(seed: 31, trials: 600) { mut t =>
+        match try parse(draw_words(mut t)) { .Ok(_) => true, .Err(m) => !m.why.is_empty() }
+    }
+}
+
+test "a command for a job is passed on untouched" {
+    verify.property(seed: 32, trials: 300) { mut t =>
+        let words = draw_words(mut t)
+        let argv: Vec<str> = ["run", "--"]
+        for w in words { argv.push(w.clone()) }
+        match try parse(argv) {
+            .Ok(.Run { command, description }) => description.is_empty() && (command == words || words.len() == 1),
+            .Ok(_) => false,
+            .Err(_) => words.len() == 0 || (words.len() == 1 && words[0].trim().is_empty()),
+        }
+    }
+}
+
+priv fn why(argv: Vec<str>) -> str { match try parse(argv) { .Ok(_) => "", .Err(m) => m.why.clone() } }
+
+test "flags may stand anywhere, be joined and be turned off" {
+    assert parse(["stop", "abc", "-f"])? == Command.Stop { id: "abc", force: true }
+    assert parse(["-f", "stop", "abc"])? == Command.Stop { id: "abc", force: true }
+    assert parse(["stop", "--force=false", "abc"])? == Command.Stop { id: "abc", force: false }
+    assert parse(["runs", "delete", "abc-1"])? == Command.DeleteRun { id: "abc-1" }
+    assert parse(["runs", "abc"])? == Command.Runs { id: "abc", json: false }
+    assert parse(["add", "-d", "x", "ls", "-a", "--help"])? == Command.Add { command: ["ls", "-a", "--help"], description: "x" }
+    assert parse(["add", "echo  hi"])? == Command.Add { command: ["echo", "hi"], description: "" }
+}
+
+test "mistakes are named" {
+    assert why(["stop"]) == "accepts 1 arg(s), received 0"
+    assert why(["ports", "a", "b"]) == "accepts at most 1 arg(s), received 2"
+    assert why(["list", "--nope"]) == "unknown flag: --nope"
+    assert why(["list", "-x"]) == "unknown shorthand flag: 'x' in -x"
+    assert why(["lst"]) == "unknown command \"lst\" for \"gob\""
+}
+
+test "every command has a help page" {
+    for s in specs() {
+        let page = help(s.path)?
+        assert page.contains("Usage:\n") && page.contains("help for ")
+    }
+}
+
+test "a running job says how far along it is" {
+    let job = gob.core.JobView {
+        id: "abc", pid: 1, status: "running", command: ["x"], workdir: "/", created_at: "", started_at: "", stdout_path: "", stderr_path: ""
+        run_count: 1, success_count: 1, failure_count: 0, success_rate: gob.core.Percent { value: 100.0 }, avg_duration_ms: 0
+        failure_avg_duration_ms: 0, min_duration_ms: 0, max_duration_ms: 0, expected_duration_ms: 10_000, expected_upper_duration_ms: 180_000
+    }
+    assert running_text(job, 7_300) == "running (73%)"
+    assert running_text(job, 20_000) == "running (past typical, up to 3m0s)"
+    assert running_text(job, 200_000) == "running (longer than usual)"
+    assert running_text(gob.core.JobView { expected_duration_ms: 0, ..job }, 5) == "running"
+}
+
+test "signals go by name in any form or by number" {
+    assert signal_number("TERM") == .Some(15)
+    assert signal_number("sighup") == .Some(1)
+    assert signal_number("9") == .Some(9)
+    assert signal_number("NOPE") is .None
+    assert signal_number("-1") is .None
+}
+
+test "fuzz: command lines" (seed: u64, mut t: std.Tape) {
+    let r = try parse(t.vec<str>(8) { mut t => t.utf8(12) })
+    assert r is .Ok(_) || r is .Err(_)
+}

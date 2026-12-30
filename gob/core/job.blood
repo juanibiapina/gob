@@ -93,6 +93,8 @@ pub struct JobView {
     pub expected_upper_duration_ms: u64
 }
 
+pub fn JobView.command_text(j: JobView) -> str { std.text.join(j.command, " ") }
+
 /// A run as clients see it.
 @derive(Eq, Show, std.Json)
 pub struct RunView {

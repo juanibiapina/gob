@@ -11,6 +11,8 @@ Package {
         Dep { name: "gob.gobfile", caps: [.Fs] }
         Dep { name: "gob.paths", caps: [.Env, .Fs, .Process] }
         Dep { name: "gob.procs", caps: [.Fs], allow_ffi: true }
+        Dep { name: "gob.tui", caps: [.Clock, .Env, .Fs, .Net, .Process], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
