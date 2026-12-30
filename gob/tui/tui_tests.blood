@@ -197,6 +197,7 @@ priv fn Daemon.happen(mut w: Daemon, mut s: State, mut t: std.Tape) {
 /// Everything in flight arrives.
 priv fn Daemon.settle(mut w: Daemon, mut s: State) {
     for _ in 0..500 {
+        w.now += 1
         if w.events.try_remove(0) is .Some(e) {
             if s.everywhere || e.job.workdir == s.here { let _ = w.accept(s.take(.Happened(e), w.now.to_u64())) }
         } else if w.asked.try_remove(0) is .Some(q) {
