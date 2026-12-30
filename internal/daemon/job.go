@@ -178,6 +178,10 @@ func (jm *JobManager) LoadFromStore() error {
 	defer jm.mu.Unlock()
 	defer jm.publishListLocked()
 
+	if err := jm.store.ResolveWorkdirs(); err != nil {
+		return fmt.Errorf("failed to resolve job directories: %w", err)
+	}
+
 	// Load jobs
 	jobs, err := jm.store.LoadJobs()
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/juanibiapina/gob/internal/workspace"
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 )
@@ -260,6 +261,71 @@ func (s *Store) LoadJobs() ([]*Job, error) {
 	}
 
 	return jobs, rows.Err()
+}
+
+// ResolveWorkdirs rewrites job directories stored as symlinks to their real
+// paths. If the real path already has a job for the same command, the two are
+// merged into that job.
+func (s *Store) ResolveWorkdirs() error {
+	jobs, err := s.LoadJobs()
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, job := range jobs {
+		workdir := workspace.Resolve(job.Workdir)
+		if workdir == job.Workdir {
+			continue
+		}
+
+		var existingID string
+		err := tx.QueryRow("SELECT id FROM jobs WHERE command_signature = ? AND workdir = ?",
+			job.CommandSignature, workdir).Scan(&existingID)
+		switch {
+		case err == sql.ErrNoRows:
+			_, err = tx.Exec("UPDATE jobs SET workdir = ? WHERE id = ?", workdir, job.ID)
+		case err == nil:
+			err = mergeJob(tx, job.ID, existingID)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to resolve directory of job %s: %w", job.ID, err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+// mergeJob moves the runs and statistics of one job into another and deletes it
+func mergeJob(tx *sql.Tx, fromID, intoID string) error {
+	if _, err := tx.Exec(`
+		UPDATE jobs SET
+			run_count = jobs.run_count + old.run_count,
+			success_count = jobs.success_count + old.success_count,
+			failure_count = jobs.failure_count + old.failure_count,
+			success_total_duration_ms = jobs.success_total_duration_ms + old.success_total_duration_ms,
+			failure_total_duration_ms = jobs.failure_total_duration_ms + old.failure_total_duration_ms,
+			min_duration_ms = MIN(COALESCE(jobs.min_duration_ms, old.min_duration_ms), COALESCE(old.min_duration_ms, jobs.min_duration_ms)),
+			max_duration_ms = MAX(COALESCE(jobs.max_duration_ms, old.max_duration_ms), COALESCE(old.max_duration_ms, jobs.max_duration_ms)),
+			description = COALESCE(jobs.description, old.description),
+			blocked = MAX(jobs.blocked, old.blocked)
+		FROM jobs AS old
+		WHERE jobs.id = ? AND old.id = ?
+	`, intoID, fromID); err != nil {
+		return err
+	}
+
+	// Deleting a job cascades to its runs, so they must move first.
+	if _, err := tx.Exec("UPDATE runs SET job_id = ? WHERE job_id = ?", intoID, fromID); err != nil {
+		return err
+	}
+	_, err := tx.Exec("DELETE FROM jobs WHERE id = ?", fromID)
+	return err
 }
 
 // LoadRuns loads all runs from the database
