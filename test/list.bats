@@ -181,7 +181,7 @@ load 'test_helper'
 @test "list command shows exit code for completed job" {
   # Run a command that exits with code 42
   "$JOB_CLI" add -- sh -c "exit 42"
-  sleep 0.5
+  wait_for_job_to_stop "$(get_job_field id)"
   
   # List jobs
   run "$JOB_CLI" list
@@ -192,7 +192,7 @@ load 'test_helper'
 @test "list command shows exit code 0 for successful job" {
   # Run a successful command
   "$JOB_CLI" add true
-  sleep 0.5
+  wait_for_job_to_stop "$(get_job_field id)"
   
   # List jobs
   run "$JOB_CLI" list
@@ -203,7 +203,7 @@ load 'test_helper'
 @test "list command with --json includes exit code" {
   # Run a command that exits with specific code
   "$JOB_CLI" add -- sh -c "exit 7"
-  sleep 0.5
+  wait_for_job_to_stop "$(get_job_field id)"
   
   run "$JOB_CLI" list --json
   assert_success
@@ -220,7 +220,7 @@ load 'test_helper'
   # Get job ID and stop it
   local job_id=$("$JOB_CLI" list --json | jq -r '.[0].id')
   "$JOB_CLI" stop "$job_id"
-  sleep 0.3
+  wait_for_job_to_stop "$(get_job_field id)"
   
   # List jobs - should just show "stopped" without exit code
   run "$JOB_CLI" list

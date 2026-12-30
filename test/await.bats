@@ -31,7 +31,6 @@ load 'test_helper'
   # Create and wait for job to complete
   "$JOB_CLI" add echo "existing output"
   local job_id=$(get_job_field id)
-  sleep 0.5
   
   # Job should be stopped now
   wait_for_job_state "$job_id" "stopped"
@@ -46,7 +45,6 @@ load 'test_helper'
 @test "await command shows summary with command" {
   "$JOB_CLI" add echo "summary test"
   local job_id=$(get_job_field id)
-  sleep 0.5
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -58,7 +56,6 @@ load 'test_helper'
 @test "await command shows summary with duration" {
   "$JOB_CLI" add sleep 0.2
   local job_id=$(get_job_field id)
-  sleep 0.5
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -69,7 +66,6 @@ load 'test_helper'
 @test "await command shows summary with exit code" {
   "$JOB_CLI" add true
   local job_id=$(get_job_field id)
-  sleep 0.3
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -80,7 +76,6 @@ load 'test_helper'
 @test "await command exits with job exit code 0 for successful job" {
   "$JOB_CLI" add true
   local job_id=$(get_job_field id)
-  sleep 0.3
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -90,7 +85,6 @@ load 'test_helper'
 @test "await command exits with job exit code for failed job" {
   "$JOB_CLI" add -- sh -c "exit 42"
   local job_id=$(get_job_field id)
-  sleep 0.3
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -101,7 +95,6 @@ load 'test_helper'
 @test "await command exits with exit code 1 for job that returns false" {
   "$JOB_CLI" add false
   local job_id=$(get_job_field id)
-  sleep 0.3
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -124,7 +117,6 @@ load 'test_helper'
 @test "await command shows stderr output for stopped job" {
   "$JOB_CLI" add -- sh -c "echo 'stderr message' >&2"
   local job_id=$(get_job_field id)
-  sleep 0.3
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"
@@ -135,7 +127,6 @@ load 'test_helper'
 @test "await command indicates job is stopped in header" {
   "$JOB_CLI" add echo "test"
   local job_id=$(get_job_field id)
-  sleep 0.3
   wait_for_job_state "$job_id" "stopped"
   
   run "$JOB_CLI" await "$job_id"

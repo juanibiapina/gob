@@ -33,8 +33,6 @@ load 'test_helper'
   # Extract PID from list --json
   TEST_PID=$("$JOB_CLI" list --json | jq -r '.[0].pid')
 
-  # Wait a moment to ensure CLI has exited
-  sleep 1
 
   # Verify process is still running
   assert kill -0 "$TEST_PID"
