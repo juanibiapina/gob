@@ -118,6 +118,8 @@ priv fn open(paths: gob.paths.Paths, move log: Log) -> Daemon needs { World } fa
         store.mark_started()?
         gob.core.Registry.new(paths.job_logs(), store.load()?)
     } catch { e => fail Trouble { why: "$e" } }
+    // Before watching them: what is ignored now would stay ignored in every job.
+    gob.procs.Procs.reset_signals()
     try {
         let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
         errdefer close_signals(move signals)

@@ -31,15 +31,15 @@ priv fn spawn(launch: gob.core.Launch, env: Vec<str>) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { SpawnFailed }
 {
-    let env = usable_env(env)
+    let given = usable_env(env)
     let name = launch.command[0]
-    let program = find_program(name, launch.workdir, path_of(env)) ?? fail SpawnFailed {
+    let program = find_program(name, launch.workdir, path_of(given)) ?? fail SpawnFailed {
         why: "exec: \"$name\": executable file not found in $$PATH"
     }
     let cmd = std.sys.command(program)
     for i in 1..launch.command.len() { std.sys.arg(mut cmd, launch.command[i]) }
     std.sys.in_dir(mut cmd, launch.workdir)
-    cmd.env = .Some(env)
+    cmd.env = .Some(given)
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null
         stdout: .File { path: launch.stdout_path.clone() }
