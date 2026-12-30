@@ -335,6 +335,21 @@ func generateJobID(existingIDs map[string]bool) string {
 	}
 }
 
+// usedJobIDsLocked returns the IDs a new job can't take (caller must hold lock).
+// Runs of merged jobs keep the ID prefix of the job that was deleted, so reusing
+// it would produce duplicate run IDs.
+func (jm *JobManager) usedJobIDsLocked() map[string]bool {
+	used := make(map[string]bool)
+	for id := range jm.jobs {
+		used[id] = true
+	}
+	for runID := range jm.runs {
+		jobID, _, _ := strings.Cut(runID, "-")
+		used[jobID] = true
+	}
+	return used
+}
+
 // ErrJobBlocked is returned when trying to start a blocked job
 type ErrJobBlocked struct {
 	Description string
@@ -433,11 +448,7 @@ func (jm *JobManager) AddJob(command []string, workdir string, description strin
 	}
 
 	// Create new job
-	existingIDs := make(map[string]bool)
-	for id := range jm.jobs {
-		existingIDs[id] = true
-	}
-	jobID := generateJobID(existingIDs)
+	jobID := generateJobID(jm.usedJobIDsLocked())
 
 	now := time.Now()
 	job := &Job{
@@ -560,11 +571,7 @@ func (jm *JobManager) CreateJob(command []string, workdir string, description st
 	}
 
 	// Create new job
-	existingIDs := make(map[string]bool)
-	for id := range jm.jobs {
-		existingIDs[id] = true
-	}
-	jobID := generateJobID(existingIDs)
+	jobID := generateJobID(jm.usedJobIDsLocked())
 
 	now := time.Now()
 	job := &Job{

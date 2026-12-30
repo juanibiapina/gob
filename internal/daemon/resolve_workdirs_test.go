@@ -83,4 +83,7 @@ func TestLoadMovesJobsFromSymlinkToRealPath(t *testing.T) {
 	if _, err := reloaded.ListRunsForJob(duplicate.ID); err == nil {
 		t.Fatal("duplicate job still exists")
 	}
+	if !reloaded.usedJobIDsLocked()[duplicate.ID] {
+		t.Fatal("ID of the merged job can be reused while its runs exist")
+	}
 }
