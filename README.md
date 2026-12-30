@@ -1,8 +1,6 @@
 # gob
 
 [![GitHub Release](https://img.shields.io/github/release/juanibiapina/gob.svg)](https://github.com/juanibiapina/gob/releases)
-[![Go Report Card](https://goreportcard.com/badge/github.com/juanibiapina/gob)](https://goreportcard.com/report/github.com/juanibiapina/gob)
-![Go](https://img.shields.io/github/languages/top/juanibiapina/gob)
 ![Languages](https://img.shields.io/github/languages/count/juanibiapina/gob)
 [![Contributors](https://img.shields.io/github/contributors/juanibiapina/gob)](https://github.com/juanibiapina/gob/graphs/contributors)
 ![Last Commit](https://img.shields.io/github/last-commit/juanibiapina/gob)
@@ -33,7 +31,7 @@
 
 ## Installation
 
-Install `gob` with Homebrew, `go install`, or a pre-built binary.
+Install `gob` with Homebrew or a pre-built binary. It runs on Linux and on macOS 15 or later.
 
 <details>
 <summary>Homebrew</summary>
@@ -42,20 +40,6 @@ Install `gob` with Homebrew, `go install`, or a pre-built binary.
 brew tap juanibiapina/taps
 brew install gob
 ```
-
-</details>
-
-<details>
-<summary>Go Install</summary>
-
-```bash
-go install github.com/juanibiapina/gob@latest
-```
-
-Requirements:
-- Go 1.25.4 or later
-
-The binary will be installed to `$GOPATH/bin` (or `$GOBIN` if set). Make sure this directory is in your `PATH`.
 
 </details>
 
@@ -179,15 +163,16 @@ To start a project's usual jobs automatically when the TUI launches, create a `.
 [[job]]
 command = "npm run dev"
 description = "Frontend on http://localhost:3000. Check here for UI errors."
+autostart = true
 
 [[job]]
 command = "npm run api"
 description = "API server on http://localhost:4000. Check logs for request debugging."
+autostart = true
 
 [[job]]
 command = "npm run storybook"
-description = "Component library on http://localhost:6006"
-autostart = false  # Add but don't start automatically
+description = "Component library on http://localhost:6006"  # Added, but not started automatically
 
 [[job]]
 command = "npm run db:reset"
@@ -198,11 +183,11 @@ blocked = true  # Prevent accidental execution
 **Fields:**
 - `command` (required): The command to run
 - `description` (optional): Context for AI agents (ports, URLs, what to check for)
-- `autostart` (optional): Whether to start the job when TUI opens (default: `true`)
+- `autostart` (optional): Whether to start the job when TUI opens (default: `false`)
 - `blocked` (optional): If `true`, the job cannot be started; CLI shows description when attempted (default: `false`)
 
 **Behavior:**
-- Jobs are started asynchronously when TUI opens (if `autostart = true`)
+- Jobs are started when TUI opens (if `autostart = true`)
 - Jobs are stopped when TUI exits (including when terminal is killed)
 - Already-running jobs have their descriptions updated if different
 - Stopped jobs with matching commands are restarted
