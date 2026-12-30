@@ -16,8 +16,7 @@ check:
 
 .PHONY: build
 build:
-	@mkdir -p dist
-	@blood build gob.cli.main -o dist/gob
+	@scripts/build
 
 # Searches for input that breaks a parser, for FUZZ_TIME per target.
 FUZZ_TIME ?= 60s

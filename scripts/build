@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Builds dist/gob. A development build is named after its commit, such as dev-1a2b3c4-dirty, so that
+# a daemon of an earlier build is noticed. Releases set their version before they come here.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+file=gob/core/version.blood
+mkdir -p dist
+if grep -q '"dev"' "$file" && commit=$(git rev-parse --short=7 HEAD 2>/dev/null); then
+  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then commit="$commit-dirty"; fi
+  # Blood takes no values from the command line, so the source holds the name while it builds.
+  original=$(mktemp)
+  cp -p "$file" "$original"
+  trap 'cp -p "$original" "$file"; rm -f "$original"' EXIT
+  scripts/set-version "dev-$commit"
+fi
+blood build gob.cli.main -o dist/gob

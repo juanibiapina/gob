@@ -32,7 +32,7 @@ run `gob shutdown` and then start fresh with the new version.
 
 ## Key Files
 
-- `gob/core/version.blood` - the version, set by `scripts/set-version` when a release is built
+- `gob/core/version.blood` - the version, set by `scripts/set-version` when a release is built and by `scripts/build` to the commit otherwise
 - `gob/client/client.blood` - `Client.connect` compares versions, `Client.connect_any_version` does not
 - `gob/tui/show.blood` - quits on a mismatch
 
