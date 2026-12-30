@@ -4,9 +4,10 @@
 
 Releases are automated via GitHub Actions and triggered by git tags.
 
-1. Update `CHANGELOG.md`: move `[Unreleased]` entries to new version section with date
-2. Commit the changelog update
-3. Create and push a version tag:
+1. Run `make check` and `make test` on a Mac, since CI only tests on Linux
+2. Update `CHANGELOG.md`: move `[Unreleased]` entries to new version section with date
+3. Commit the changelog update
+4. Create and push a version tag:
 
 ```bash
 git tag v1.0.0
