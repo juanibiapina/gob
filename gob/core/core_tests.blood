@@ -142,3 +142,9 @@ test "requests from the Go client still decode" {
     let unknown = try Request.decode("{\"type\":\"dance\"}")
     assert unknown is .Err(e) && "$e" == "unknown request type: dance"
 }
+
+test "a whole percentage is written without a fraction" {
+    assert std.json.encode(Percent { value: 100.0 }) == "100"
+    assert std.json.encode(Percent { value: 66.5 }) == "66.5"
+    assert std.json.decode<Percent>("100")? == Percent { value: 100.0 }
+}

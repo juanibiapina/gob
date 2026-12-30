@@ -83,7 +83,7 @@ pub struct JobView {
     pub run_count: u64
     pub success_count: u64
     pub failure_count: u64
-    pub success_rate: f64
+    pub success_rate: Percent
     pub avg_duration_ms: u64
     pub failure_avg_duration_ms: u64
     pub min_duration_ms: u64

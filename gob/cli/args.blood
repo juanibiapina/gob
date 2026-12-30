@@ -1,0 +1,288 @@
+/// Reading the command line, and the help that explains it.
+namespace gob.cli
+
+/// A command line gob does not understand.
+pub struct Misuse { why: str, hint: str = "" }
+
+/// A command line, sorted into its parts but not yet understood.
+priv struct Line { spec: Spec, on: Set<str>, args: Vec<str> }
+
+/// What the user asked for, complete and checked.
+@derive(Eq, Show)
+pub enum Command {
+    Help { path: str }
+    Version
+    Overview
+    Add { command: Vec<str>, description: str }
+    Run { command: Vec<str>, description: str }
+    Await { id: str }
+    Events { all: bool }
+    List { all: bool, workdir: bool, json: bool }
+    Logs { id: Option<str>, follow: bool }
+    Ping
+    Ports { id: Option<str>, all: bool, json: bool }
+    Remove { id: str }
+    Restart { id: str, follow: bool }
+    Runs { id: str, json: bool }
+    DeleteRun { id: str }
+    Shutdown
+    Signal { id: str, signal: str }
+    Start { id: str, follow: bool }
+    Stats { id: str, json: bool }
+    Output { id: str, stream: Stream, follow: bool }
+    Stop { id: str, force: bool }
+    Tui
+    Daemon { foreground: bool }
+    Completion { shell: str }
+    /// A shell asking what could come next; the last word is what is typed so far.
+    Complete { words: Vec<str> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stream { Stdout, Stderr }
+
+priv fn find_spec(path: str) -> Option<Spec> {
+    for s in specs() { if s.path == path { return .Some(s.clone()) } }
+    .None
+}
+
+/// Direct subcommands of `path` that help lists.
+priv fn children(path: str) -> Vec<Spec> {
+    let prefix = if path.is_empty() { "" } else { "$path " }
+    let out = [s.clone() for s in specs() if !s.hidden && s.path.starts_with(prefix) && s.path != path && !s.path[prefix.len()..s.path.len()].contains(" ")]
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+priv fn last_word(path: str) -> str {
+    let words = path.split(" ")
+    words[words.len() - 1].clone()
+}
+
+/// How many letters must change to get from `a` to `b`.
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = diagonal + (if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 })
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(change, std.num.min(row[j], diagonal) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+priv fn unknown_command(word: str, path: str) -> Misuse {
+    let near = [s.path.clone() for s in children(path) if distance(word, last_word(s.path)) <= 2 || last_word(s.path).starts_with(word)]
+    let gob = if path.is_empty() { "gob" } else { "gob $path" }
+    let hint = ""
+    if near.len() > 0 {
+        hint.push("\nDid you mean this?\n")
+        for n in near { hint.push("\t${last_word(n)}\n") }
+        hint.push("\n")
+    }
+    hint.push("Run '$gob --help' for usage.")
+    Misuse { why: "unknown command \"$word\" for \"$gob\"", hint }
+}
+
+priv fn arity_error(arity: Arity, n: u64) -> Option<Misuse> {
+    match arity {
+        .Any => .None,
+        .Exactly(want) => if n == want { .None } else { .Some(Misuse { why: "accepts $want arg(s), received $n" }) },
+        .AtMost(want) => if n <= want { .None } else { .Some(Misuse { why: "accepts at most $want arg(s), received $n" }) },
+    }
+}
+
+/// Switches `word` on, or off with `=false`.
+priv fn read_flag(mut line: Line, word: str) fails { Misuse } {
+    let name = word[2..word.len()].clone()
+    let value = true
+    if (try name.find("=")).ok() is .Some(at) {
+        value = match name[at + 1..name.len()].clone() {
+            "true" | "1" | "t" => true,
+            "false" | "0" | "f" => false,
+            other => fail Misuse { why: "invalid argument \"$other\" for \"--${name[0..at]}\" flag" },
+        }
+        name = name[0..at].clone()
+    }
+    for f in line.spec.flags {
+        if f.name == name {
+            if value { let _ = line.on.insert(name.clone()) } else { let _ = line.on.remove(name) }
+            return
+        }
+    }
+    fail Misuse { why: "unknown flag: --$name" }
+}
+
+priv fn read_letters(mut line: Line, word: str) fails { Misuse } {
+    for i in 1..word.len() {
+        let letter = word[i..i + 1].clone()
+        let name = for f in line.spec.flags { if f.letter == letter { break f.name.clone() } } else {
+            fail Misuse { why: "unknown shorthand flag: '$letter' in $word" }
+        }
+        let _ = line.on.insert(name)
+    }
+}
+
+/// Understands `argv`, or says what is wrong with it.
+pub fn parse(argv: Vec<str>) -> Command fails { Misuse } {
+    if argv.len() == 0 { return .Overview }
+    // The first word that is not a flag names the command, and a second one may narrow it down.
+    let rest = argv.clone()
+    let path = ""
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i].starts_with("-") { i += 1; continue }
+        if path.is_empty() && rest[i] == "__complete" { return .Complete { words: rest[i + 1..rest.len()].to_vec() } }
+        let longer = if path.is_empty() { rest[i].clone() } else { "$path ${rest[i]}" }
+        let .Some(spec) = find_spec(longer) else {
+            if path.is_empty() || path == "completion" { fail unknown_command(rest[i], path) }
+            break
+        }
+        path = longer
+        let _ = rest.remove(i) catch { NotFound {} => break }
+        if spec.takes_command || spec.path == "help" { break }
+    }
+    let .Some(spec) = find_spec(path) else {
+        for word in rest {
+            match word.clone() {
+                "-h" | "--help" => return .Help { path: "" },
+                "-v" | "--version" => return .Version,
+                _ => if word.starts_with("--") { fail Misuse { why: "unknown flag: $word" } } else {
+                    fail Misuse { why: "unknown shorthand flag: '${word[1..word.len()]}' in $word" }
+                },
+            }
+        }
+        return .Overview
+    }
+    if path == "help" { return .Help { path: std.text.join(rest, " ") } }
+    if spec.takes_command {
+        if rest.len() > 0 && (rest[0] == "--help" || rest[0] == "-h") { return .Help { path } }
+        let (command, description) = read_command(rest)?
+        return if path == "add" { .Add { command, description } } else { .Run { command, description } }
+    }
+    let line = Line { spec, on: Set.new(), args: [] }
+    let open = true
+    for word in rest {
+        if !open || !word.starts_with("-") || word == "-" {
+            line.args.push(word.clone())
+        } else if word == "--" {
+            open = false
+        } else if word == "--help" || word == "-h" {
+            return .Help { path }
+        } else if word.starts_with("--") {
+            read_flag(mut line, word)?
+        } else {
+            read_letters(mut line, word)?
+        }
+    }
+    if arity_error(line.spec.arity, line.args.len()) is .Some(m) { fail m }
+    understand(line)
+}
+
+/// A line that passed its checks, as a command.
+priv fn understand(line: Line) -> Command {
+    let id = if line.args.len() > 0 { line.args[0].clone() } else { "" }
+    let some_id: Option<str> = if line.args.len() > 0 { .Some(id.clone()) } else { .None }
+    let all = line.on.contains("all")
+    let json = line.on.contains("json")
+    let follow = line.on.contains("follow")
+    match line.spec.path.clone() {
+        "await" => .Await { id },
+        "events" => .Events { all },
+        "list" => .List { all, workdir: all || line.on.contains("workdir"), json },
+        "logs" => .Logs { id: some_id, follow },
+        "ping" => .Ping,
+        "ports" => .Ports { id: some_id, all, json },
+        "remove" => .Remove { id },
+        "restart" => .Restart { id, follow },
+        "runs" => .Runs { id, json },
+        "runs delete" => .DeleteRun { id },
+        "shutdown" => .Shutdown,
+        "signal" => .Signal { id, signal: line.args[1].clone() },
+        "start" => .Start { id, follow },
+        "stats" => .Stats { id, json },
+        "stdout" => .Output { id, stream: .Stdout, follow },
+        "stderr" => .Output { id, stream: .Stderr, follow },
+        "stop" => .Stop { id, force: line.on.contains("force") },
+        "tui" => .Tui,
+        "daemon" => .Daemon { foreground: line.on.contains("foreground") },
+        "completion" => .Help { path: "completion" },
+        "completion bash" | "completion fish" | "completion powershell" | "completion zsh" => .Completion { shell: last_word(line.spec.path) },
+        _ => .Overview,
+    }
+}
+
+/// The command line after `add` or `run`: gob's own description first, then someone else's words,
+/// which are never looked at as flags. A single argument with blanks is split.
+priv fn read_command(words: Vec<str>) -> (Vec<str>, str) fails { Misuse } {
+    let description = ""
+    let from: u64 = 0
+    while from < words.len() {
+        let w = words[from].clone()
+        if w == "--" { from += 1; break }
+        if w == "--description" || w == "-d" {
+            if from + 1 >= words.len() { fail Misuse { why: "--description requires a value" } }
+            description = words[from + 1].clone()
+            from += 2
+        } else if w.starts_with("--description=") {
+            description = w[14..w.len()].clone()
+            from += 1
+        } else if w.starts_with("-d=") {
+            description = w[3..w.len()].clone()
+            from += 1
+        } else {
+            break
+        }
+    }
+    let command = words[from..words.len()].to_vec()
+    if command.len() == 1 && command[0].contains(" ") { command = gob.gobfile.split_words(command[0]) }
+    if command.len() == 0 { fail Misuse { why: "requires at least 1 arg(s)" } }
+    (command, description)
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    let columns: u64 = 0
+    for _ in text.chars() { columns += 1 }
+    for _ in columns..width { out.push(" ") }
+    out
+}
+
+/// The help page of a command, or of gob itself for an empty `path`.
+pub fn help(path: str) -> str fails { Misuse } {
+    let is_root = path.is_empty()
+    let spec = if is_root {
+        Spec { path: "", usage: "", short: "", long: ROOT_LONG }
+    } else {
+        find_spec(path) ?? fail Misuse { why: "Unknown help topic [`$path`]" }
+    }
+    let gob = if is_root { "gob" } else { "gob $path" }
+    let out = if spec.long.is_empty() { spec.short.clone() } else { spec.long.clone() }
+    let subcommands = children(path)
+    out.push("\n\nUsage:\n")
+    if is_root {
+        out.push("  gob [flags]\n")
+    } else if path != "completion" {
+        out.push("  gob ${spec.usage}${if path.starts_with("completion ") { "" } else { " [flags]" }}\n")
+    }
+    if subcommands.len() > 0 {
+        out.push("  $gob [command]\n\nAvailable Commands:\n")
+        for s in subcommands { out.push("  ${padded(last_word(s.path), 11)} ${s.short}\n") }
+    }
+    out.push("\nFlags:\n")
+    let flags = spec.flags.clone()
+    flags.push(Flag { name: "help", letter: "h", help: "help for ${last_word(gob)}" })
+    if is_root { flags.push(Flag { name: "version", letter: "v", help: "version for gob" }) }
+    flags.sort_by { a, b => a.name.cmp(b.name) }
+    let width: u64 = 0
+    for f in flags { width = std.num.max(width, f.name.len()) }
+    for f in flags {
+        out.push(if f.letter.is_empty() { "      " } else { "  -${f.letter}, " })
+        out.push("--${padded(f.name, width)}   ${f.help}\n")
+    }
+    if subcommands.len() > 0 { out.push("\nUse \"$gob [command] --help\" for more information about a command.\n") }
+    out
+}

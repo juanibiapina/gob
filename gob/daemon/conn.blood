@@ -33,19 +33,21 @@ pub linear struct Conn {
     sent: u64
     /// The other side will send nothing more.
     deaf: bool
-    /// The system can take more; unknown until a send says otherwise.
+    /// The system would take no more at the last send.
     blocked: bool
+    /// What the poller was last told to watch for.
+    interest: std.sys.Interest
 }
 
 pub fn Conn.new(move fd: std.os.Fd, token: u64) -> Conn {
     Conn {
         fd: move fd, token, purpose: .Asking, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0
-        deaf: false, blocked: false
+        deaf: false, blocked: false, interest: std.sys.Interest.of(.Readable)
     }
 }
 
 pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
-    let Conn { fd, token: _, purpose: _, inbox: _, outbox: _, sent: _, deaf: _, blocked: _ } = move c
+    let Conn { fd, token: _, purpose: _, inbox: _, outbox: _, sent: _, deaf: _, blocked: _, interest: _ } = move c
     let _ = try std.sys.Net.close(move fd)
 }
 

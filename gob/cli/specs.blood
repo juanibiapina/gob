@@ -1,0 +1,771 @@
+/// Every command as the user meets it: names, flags and help.
+namespace gob.cli
+
+@derive(Copy)
+priv enum Arity { Any, Exactly(u64), AtMost(u64) }
+
+/// Every flag gob has is a switch.
+priv struct Flag { name: str, letter: str = "", help: str }
+
+priv struct Spec {
+    /// The words that name it, such as `runs delete`.
+    path: str
+    usage: str
+    short: str
+    /// What `--help` opens with; empty means `short`.
+    long: str
+    flags: Vec<Flag> = []
+    arity: Arity = .Any
+    /// Everything after its own flags is a command line for someone else.
+    takes_command: bool = false
+    /// Its first argument is a job ID, which shells can complete.
+    completes_jobs: bool = false
+    hidden: bool = false
+}
+
+priv const ROOT_LONG: str = """
+A CLI to manage background processes with a shared interface for you and your AI coding agent.
+
+Start a dev server with Claude Code, check its logs yourself. Or vice-versa.
+Everyone has the same view. No more copy-pasting logs through chat.
+"""
+
+priv fn specs() -> Vec<Spec> {
+    [
+        Spec {
+            path: "add", usage: "add [--description <desc>] [--] <command> [args...]", short: "Create and start a new background job", arity: .Any, takes_command: true
+            flags: []
+            long: """
+Create and start a new background job that continues running after the CLI exits.
+
+The job is started as a detached process and assigned a unique job ID.
+Use this ID with other commands to manage the job.
+
+Examples:
+  # Add a long-running sleep
+  gob add sleep 3600
+
+  # Add a server
+  gob add python -m http.server 8080
+
+  # Add a background compilation
+  gob add make build
+
+  # Quoted command strings also work
+  gob add "make test"
+
+  # Optional -- separator is also supported
+  gob add -- npm run --flag
+
+  # Add with a description
+  gob add --description "Dev server" npm run dev
+  gob add -d "Build watcher" -- npm run build:watch
+
+Output:
+  Added job <job_id> running: <command>
+
+Exit codes:
+  0: Job added successfully
+  1: Error (missing command, failed to start)
+"""
+        },
+        Spec {
+            path: "await", usage: "await <job_id>", short: "Wait for a job to complete and show its output", arity: .Exactly(1), completes_jobs: true
+            flags: []
+            long: """
+Wait for a job to complete, streaming its output in real-time.
+
+For running jobs:
+  - Streams stdout and stderr in real-time
+  - Waits until the job completes
+  - Shows a summary with exit code and duration
+
+For stopped jobs:
+  - Displays the complete stdout and stderr output
+  - Shows a summary with exit code and duration
+
+The job continues running in the background if you press Ctrl+C.
+
+Examples:
+  # Wait for job abc to complete
+  gob await abc
+
+Output:
+  Shows the job's stdout and stderr, followed by a summary.
+
+Exit codes:
+  Exits with the job's exit code (0 if successful, non-zero otherwise).
+  Exits with 1 if there's an error (job not found, connection failed).
+"""
+        },
+        Spec {
+            path: "completion", usage: "completion", short: "Generate the autocompletion script for the specified shell", arity: .Any
+            flags: []
+            long: """
+Generate the autocompletion script for gob for the specified shell.
+See each sub-command's help for details on how to use the generated script.
+"""
+        },
+        Spec {
+            path: "completion bash", usage: "completion bash", short: "Generate the autocompletion script for bash", arity: .Any
+            flags: [Flag { name: "no-descriptions", help: "disable completion descriptions" }]
+            long: """
+Generate the autocompletion script for the bash shell.
+
+This script depends on the 'bash-completion' package.
+If it is not installed already, you can install it via your OS's package manager.
+
+To load completions in your current shell session:
+
+	source <(gob completion bash)
+
+To load completions for every new session, execute once:
+
+#### Linux:
+
+	gob completion bash > /etc/bash_completion.d/gob
+
+#### macOS:
+
+	gob completion bash > $$(brew --prefix)/etc/bash_completion.d/gob
+
+You will need to start a new shell for this setup to take effect.
+"""
+        },
+        Spec {
+            path: "completion fish", usage: "completion fish", short: "Generate the autocompletion script for fish", arity: .Any
+            flags: [Flag { name: "no-descriptions", help: "disable completion descriptions" }]
+            long: """
+Generate the autocompletion script for the fish shell.
+
+To load completions in your current shell session:
+
+	gob completion fish | source
+
+To load completions for every new session, execute once:
+
+	gob completion fish > ~/.config/fish/completions/gob.fish
+
+You will need to start a new shell for this setup to take effect.
+"""
+        },
+        Spec {
+            path: "completion powershell", usage: "completion powershell", short: "Generate the autocompletion script for powershell", arity: .Any
+            flags: [Flag { name: "no-descriptions", help: "disable completion descriptions" }]
+            long: """
+Generate the autocompletion script for powershell.
+
+To load completions in your current shell session:
+
+	gob completion powershell | Out-String | Invoke-Expression
+
+To load completions for every new session, add the output of the above command
+to your powershell profile.
+"""
+        },
+        Spec {
+            path: "completion zsh", usage: "completion zsh", short: "Generate the autocompletion script for zsh", arity: .Any
+            flags: [Flag { name: "no-descriptions", help: "disable completion descriptions" }]
+            long: """
+Generate the autocompletion script for the zsh shell.
+
+If shell completion is not already enabled in your environment you will need
+to enable it.  You can execute the following once:
+
+	echo "autoload -U compinit; compinit" >> ~/.zshrc
+
+To load completions in your current shell session:
+
+	source <(gob completion zsh)
+
+To load completions for every new session, execute once:
+
+#### Linux:
+
+	gob completion zsh > "$${fpath[1]}/_gob"
+
+#### macOS:
+
+	gob completion zsh > $$(brew --prefix)/share/zsh/site-functions/_gob
+
+You will need to start a new shell for this setup to take effect.
+"""
+        },
+        Spec {
+            path: "events", usage: "events", short: "Subscribe to daemon events", arity: .Any
+            flags: [Flag { name: "all", letter: "a", help: "Show events from all directories" }]
+            long: """
+Subscribe to daemon events and print them as JSON.
+
+By default, only shows events for jobs in the current directory.
+Use --all to see events from all directories.
+
+Events are printed as JSON objects, one per line:
+  {"type":"job_added","job_id":"V3x0QqI","job":{...}}
+  {"type":"job_stopped","job_id":"V3x0QqI","job":{...}}
+
+Event types:
+  job_added   - A new job was created
+  job_started - A stopped job was started
+  job_stopped - A running job was stopped
+  job_removed - A job was removed
+
+This is useful for testing and debugging event subscriptions.
+Press Ctrl+C to stop.
+"""
+        },
+        Spec {
+            path: "list", usage: "list", short: "List background jobs", arity: .Any
+            flags: [Flag { name: "all", letter: "a", help: "Show jobs from all directories (implies --workdir)" }, Flag { name: "json", help: "Output in JSON format" }, Flag { name: "workdir", help: "Show working directory for each job" }]
+            long: """
+List background jobs with their current status.
+
+By default, only shows jobs started in the current directory.
+Use --all to see jobs from all directories.
+
+Shows job ID, PID, status (running/stopped), and the original command.
+If a job has a description, it is shown on a second indented line.
+Use --workdir to also display the working directory for each job.
+Jobs are sorted by start time (newest first).
+
+For running jobs that usually finish on their own, the status shows progress
+against the typical duration of past runs, then how much longer runs may take:
+  running (73%)
+  running (past typical, up to 3m)
+  running (longer than usual)
+Jobs that usually end by being stopped (servers, watchers) show no progress.
+
+Output format:
+  <job_id>: [<pid>] <status>: <command>
+           <description>   (if present)
+
+With --workdir:
+  <job_id>: [<pid>] <status> (<workdir>): <command>
+
+Where:
+  job_id: Unique identifier - use this for other commands
+  pid:    Process ID (or "-" if stopped)
+  status: 'running', 'running (N%)', 'running (past typical, up to <time>)',
+          'running (longer than usual)', 'stopping', or 'stopped'
+  workdir: Directory where job was started (only with --workdir or --all)
+  command: Original command that was executed
+
+Example output:
+  V3x0QqI: [12345] running (73%): npm run dev
+           Development server for the frontend app
+  V3x0PrH: [-] stopped: npm run build:watch
+           Watches TypeScript and rebuilds on change
+
+Example with --workdir:
+  V3x0QqI: [12345] running (/home/user/project): sleep 3600
+
+If no jobs exist:
+  No jobs found
+
+Exit codes:
+  0: Success
+  1: Error reading jobs
+"""
+        },
+        Spec {
+            path: "logs", usage: "logs [job_id]", short: "Display stdout and stderr for jobs", arity: .AtMost(1), completes_jobs: true
+            flags: [Flag { name: "follow", letter: "f", help: "Follow log output in real-time" }]
+            long: """
+Display both stdout and stderr output for background jobs.
+
+Without arguments, shows output for all jobs in the current directory.
+With a job ID, shows output for that specific job.
+
+In dump mode (default), reads existing log content and exits.
+In follow mode (-f), streams output in real-time.
+
+DUMP MODE (default):
+  stdout content is written to stdout, stderr content is written to stderr.
+  This preserves stream separation for downstream processing.
+
+  # Dump all jobs in current directory
+  gob logs
+
+  # Dump a specific job
+  gob logs V3x0QqI
+
+  # Redirect stderr to see only stdout
+  gob logs V3x0QqI 2>/dev/null
+
+FOLLOW MODE (-f):
+  Each line is prefixed with a tag in square brackets:
+  - [<job_id>] default color prefix for stdout lines
+  - [<job_id>] yellow prefix for stderr lines
+  - [gob] cyan prefix for system events (process started/stopped)
+
+  # Follow all jobs in current directory
+  gob logs -f
+
+  # Follow a specific job
+  gob logs -f V3x0QqI
+
+Exit codes:
+  0: Success
+  1: Error (job not found, log files not available)
+"""
+        },
+        Spec {
+            path: "overview", usage: "overview", short: "Show overview and common usage patterns", arity: .Any
+            flags: []
+            long: """
+Display an overview of job management and common workflow patterns.
+"""
+        },
+        Spec {
+            path: "ping", usage: "ping", short: "Ping the daemon to verify it's running", arity: .Any
+            flags: []
+            long: ""
+        },
+        Spec {
+            path: "ports", usage: "ports [job_id]", short: "List listening ports for jobs", arity: .AtMost(1), completes_jobs: true
+            flags: [Flag { name: "all", letter: "a", help: "Show ports from all directories" }, Flag { name: "json", help: "Output in JSON format" }]
+            long: """
+List listening ports for jobs.
+
+If a job_id is provided, shows ports for that specific job.
+Otherwise, shows ports for all running jobs in the current directory.
+Use --all to see ports from all directories.
+
+This includes ports opened by child processes spawned by the job.
+
+Output format (single job):
+  PORT   PROTO  ADDRESS      PID
+  8080   tcp    0.0.0.0      1234
+  8081   tcp    127.0.0.1    1235
+
+Output format (multiple jobs):
+  JOB    PORT   PROTO  ADDRESS      PID
+  abc    8080   tcp    0.0.0.0      1234
+  def    3000   tcp    0.0.0.0      5678
+
+Exit codes:
+  0: Success
+  1: Error (job not found)
+"""
+        },
+        Spec {
+            path: "remove", usage: "remove <job_id>", short: "Remove a stopped job", arity: .Exactly(1), completes_jobs: true
+            flags: []
+            long: """
+Remove a single stopped job and all its run history.
+
+Only works on stopped jobs - returns an error if the job is still running.
+Use 'gob stop' first if needed.
+
+Example:
+  # Remove a specific stopped job
+  gob remove V3x0QqI
+
+Output:
+  Removed job <job_id> (PID <pid>)
+
+Notes:
+  - Only works on stopped jobs (use 'gob stop' first if needed)
+  - Removes the job and all its run history (stats, logs)
+  - Use 'gob shutdown' to stop all jobs and shutdown the daemon
+
+Exit codes:
+  0: Job removed successfully
+  1: Error (job not found, job still running, failed to remove)
+"""
+        },
+        Spec {
+            path: "restart", usage: "restart <job_id>", short: "Restart a job (stop + start)", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "follow", letter: "f", help: "Follow output until job completes" }]
+            long: """
+Restart a job by stopping it (if running) and starting it again.
+
+If the job is running, sends SIGTERM to stop it first.
+If the job is already stopped, simply starts it.
+
+The job ID remains the same, but a new PID is assigned.
+
+Examples:
+  # Restart a running job
+  gob restart V3x0QqI
+
+  # Restart a stopped job (same as start)
+  gob restart V3x0QqI
+
+  # Restart and follow output until completion
+  gob restart -f V3x0QqI
+
+Output:
+  Restarted job <job_id> with new PID <pid> running: <command>
+
+Notes:
+  - Works on both running and stopped jobs
+  - Uses SIGTERM for graceful shutdown (not SIGKILL)
+  - Preserves the job ID while updating the PID
+  - Useful for applying configuration changes or recovering from issues
+
+Exit codes:
+  0: Job restarted successfully
+  1: Error (job not found, failed to stop/start)
+"""
+        },
+        Spec {
+            path: "run", usage: "run [--description <desc>] [--] <command> [args...]", short: "Add a job and wait for it to complete", arity: .Any, takes_command: true
+            flags: []
+            long: """
+Add a new background job and wait for it to complete.
+
+The job is started as a detached process. Output is suppressed on success
+and dumped on failure. Use 'gob add' + 'gob await' for real-time streaming.
+
+On success: prints a summary with helper commands to inspect output.
+On failure: prints the full stdout and stderr, then a summary.
+
+Examples:
+  # Run a build and wait for it
+  gob run make build
+
+  # Run tests
+  gob run npm test
+
+  # Quoted command strings also work
+  gob run "make test"
+
+  # Optional -- separator is also supported
+  gob run -- npm run --flag
+
+  # Run with a description
+  gob run --description "Build project" make build
+  gob run -d "Run tests" -- npm test
+
+Output:
+  Shows job statistics (if available), then waits silently.
+  On success: summary with commands to view output.
+  On failure: full stdout/stderr followed by summary.
+
+Exit codes:
+  Exits with the job's exit code (0 if successful, non-zero otherwise).
+  Exits with 1 if there's an error (missing command, failed to start).
+"""
+        },
+        Spec {
+            path: "runs", usage: "runs <job_id>", short: "Show run history for a job", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "json", help: "Output in JSON format" }]
+            long: """
+Show the run history for a job.
+
+Displays all runs for the specified job, sorted by start time (newest first).
+Each run shows its ID, when it started, duration, and exit status.
+
+Output format:
+  <run_id>  <started>  <duration>  <status>
+
+Where:
+  run_id:   Internal run identifier (e.g., abc-1, abc-2)
+  started:  When the run started (relative time or timestamp)
+  duration: How long the run took (or "running" if still active)
+  status:   Exit status: ◉ (running), ✓ (0) for success, ✗ (N) for failure
+
+Example output:
+  abc-5  2 min ago   running   ◉
+  abc-4  1 hour ago  2m15s     ✓ (0)
+  abc-3  2 hours ago 2m45s     ✗ (1)
+
+Subcommands:
+  runs delete <run_id>  Delete a stopped run and its log files
+
+Exit codes:
+  0: Success
+  1: Error (job not found)
+"""
+        },
+        Spec {
+            path: "runs delete", usage: "runs delete <run_id>", short: "Delete a stopped run and its log files", arity: .Exactly(1)
+            flags: []
+            long: """
+Delete a stopped run and its associated log files.
+
+The run must be stopped (not currently running). To delete a running run,
+first stop the job with 'gob stop <job_id>'.
+
+Examples:
+  gob runs delete abc-1
+  gob runs delete myserver-5
+
+Exit codes:
+  0: Success
+  1: Error (run not found, run still running)
+"""
+        },
+        Spec {
+            path: "shutdown", usage: "shutdown", short: "Stop all running jobs and shutdown daemon", arity: .Any
+            flags: []
+            long: """
+Stop all running jobs and shutdown the daemon.
+
+Workflow:
+  1. Sends SIGTERM to all running jobs
+  2. Waits for graceful termination (SIGKILL after timeout)
+  3. Shuts down the daemon
+
+Example:
+  gob shutdown
+
+Output:
+  Stopped <n> running job(s)
+  Daemon shut down
+
+Notes:
+  - Uses SIGTERM (graceful) not SIGKILL initially
+  - Job history is preserved (jobs are not removed)
+  - Daemon will restart automatically on next gob command
+
+Exit codes:
+  0: Shutdown completed successfully
+  1: Error (failed to stop jobs, failed to shutdown)
+"""
+        },
+        Spec {
+            path: "signal", usage: "signal <job_id> <signal>", short: "Send a signal to a background job", arity: .Exactly(2), completes_jobs: true
+            flags: []
+            long: """
+Send a specific signal to a background job.
+
+More flexible than 'job stop' - useful for custom signals like HUP (reload)
+or USR1/USR2 (application-defined handlers).
+
+Signal format:
+  Accepts both names and numbers:
+  - Names: TERM, SIGTERM, HUP, SIGHUP, INT, SIGINT, KILL, SIGKILL, etc.
+  - Numbers: 1 (HUP), 2 (INT), 9 (KILL), 15 (TERM), etc.
+
+Examples:
+  # Reload configuration (common for servers)
+  gob signal V3x0QqI HUP
+
+  # Interrupt a job
+  gob signal V3x0QqI INT
+
+  # Send custom signal by number
+  gob signal V3x0QqI 10
+
+  # Forcefully kill
+  gob signal V3x0QqI KILL
+
+Output:
+  Sent signal <signal> to job <job_id> (PID <pid>)
+
+Common signals:
+  HUP (1)   - Hangup (often used for reload)
+  INT (2)   - Interrupt (Ctrl+C)
+  TERM (15) - Terminate (graceful shutdown)
+  KILL (9)  - Kill (forceful, cannot be caught)
+  USR1 (10) - User-defined signal 1
+  USR2 (12) - User-defined signal 2
+
+Notes:
+  - Sending a signal to a stopped job is not an error (idempotent)
+  - Use 'job list' to find job IDs
+
+Exit codes:
+  0: Signal sent successfully (or job already stopped)
+  1: Error (job not found, invalid signal, failed to send)
+"""
+        },
+        Spec {
+            path: "start", usage: "start <job_id>", short: "Start a stopped job", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "follow", letter: "f", help: "Follow output until job completes" }]
+            long: """
+Start a stopped job by its job ID.
+
+The job must be stopped (not running). If you want to restart a running job,
+use 'gob restart' instead.
+
+Examples:
+  # Start a stopped job
+  gob start V3x0QqI
+
+  # Start and follow output until completion
+  gob start -f V3x0QqI
+
+Output:
+  Started job <job_id> with PID <pid> running: <command>
+
+Exit codes:
+  0: Job started successfully
+  1: Error (job not found, job already running, failed to start)
+"""
+        },
+        Spec {
+            path: "stats", usage: "stats <job_id>", short: "Show statistics for a job", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "json", help: "Output in JSON format" }]
+            long: """
+Show statistics for a job.
+
+Displays aggregated statistics across all runs of the specified job, including:
+- Total number of runs (successes, failures, and killed processes)
+- Success rate (percentage of runs with exit code 0)
+- Duration statistics for successes (average, minimum, maximum)
+- Duration statistics for failures (average)
+
+Example output:
+  Job: abc (make test)
+  Total runs: 10
+  Success rate: 70% (7/10)
+  Avg success duration: 2m30s
+  Avg failure duration: 15s
+  Fastest: 2m15s
+  Slowest: 2m45s
+
+With --json, outputs the full job response including statistics fields
+(run_count, success_count, failure_count, success_rate, avg_duration_ms,
+failure_avg_duration_ms, min_duration_ms, max_duration_ms) along with
+all standard job fields (id, status, command, etc.).
+
+Note: Statistics are calculated from completed runs only.
+Running jobs and killed processes are excluded from duration averages.
+Killed processes (sent SIGTERM/SIGKILL) still count toward total runs but
+not toward success/failure counts or duration statistics.
+
+Exit codes:
+  0: Success
+  1: Error (job not found)
+"""
+        },
+        Spec {
+            path: "stderr", usage: "stderr <job_id>", short: "Display stderr output for a job", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "follow", letter: "f", help: "Follow log output in real-time" }]
+            long: """
+Display the raw stderr output for a background job.
+
+Shows all output that the job has written to stderr since it started.
+The output is displayed exactly as written, without any prefixes or formatting.
+Use the logs command instead for prefixed output with multiple streams.
+
+Example:
+  # View stderr for a job
+  gob stderr V3x0QqI
+
+  # Follow stderr in real-time
+  gob stderr -f V3x0QqI
+
+Notes:
+  - Output is raw with no prefixes (unlike the logs command)
+  - Shows the complete output from the beginning
+  - Use -f/--follow to stream output in real-time
+
+Exit codes:
+  0: Output displayed successfully
+  1: Error (job not found, log file not available)
+"""
+        },
+        Spec {
+            path: "stdout", usage: "stdout <job_id>", short: "Display stdout output for a job", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "follow", letter: "f", help: "Follow log output in real-time" }]
+            long: """
+Display the raw stdout output for a background job.
+
+Shows all output that the job has written to stdout since it started.
+The output is displayed exactly as written, without any prefixes or formatting.
+Use the logs command instead for prefixed output with multiple streams.
+
+Example:
+  # View stdout for a job
+  gob stdout V3x0QqI
+
+  # Follow stdout in real-time
+  gob stdout -f V3x0QqI
+
+Notes:
+  - Output is raw with no prefixes (unlike the logs command)
+  - Shows the complete output from the beginning
+  - Use -f/--follow to stream output in real-time
+
+Exit codes:
+  0: Output displayed successfully
+  1: Error (job not found, log file not available)
+"""
+        },
+        Spec {
+            path: "stop", usage: "stop <job_id>", short: "Stop a background job", arity: .Exactly(1), completes_jobs: true
+            flags: [Flag { name: "force", letter: "f", help: "Send SIGKILL instead of SIGTERM for forceful termination" }]
+            long: """
+Stop a background job by sending a signal to terminate it.
+
+By default, sends SIGTERM for graceful shutdown and waits for verification.
+While waiting, gob list reports 'stopping'.
+Use --force to escalate to SIGKILL, including an ongoing graceful stop.
+
+Use 'job list' to find job IDs.
+
+Examples:
+  # Gracefully stop a job
+  gob stop V3x0QqI
+
+  # Forcefully kill a stubborn job
+  gob stop V3x0QqI --force
+
+Output:
+  Stopped job <job_id> (PID <pid>)
+
+Or with --force:
+  Force stopped job <job_id> (PID <pid>)
+
+Notes:
+  - Stopping an already-stopped job is not an error (idempotent)
+  - Use --force if the job doesn't respond to SIGTERM
+  - Job is NOT removed (use 'gob remove' to remove it)
+
+Exit codes:
+  0: Job stopped successfully (or already stopped)
+  1: Error (job not found, failed to send signal)
+"""
+        },
+        Spec {
+            path: "tui", usage: "tui", short: "Launch interactive TUI", arity: .Any
+            flags: []
+            long: """
+Launch an interactive terminal user interface for managing gob jobs.
+
+The TUI provides a full-screen split-panel interface with:
+  - Left panel: Job list with status indicators
+  - Right panel: Live log viewer for selected job
+  - Real-time updates every 500ms
+
+LAYOUT:
+  ┌─ Jobs ─────────────┬─ Logs ──────────────────┐
+  │ ● V3x0QqI [1234]   │ [V3x0QqI] output line 1 │
+  │ ○ V3x0PrH [1235]   │ [V3x0QqI] output line 2 │
+  └────────────────────┴─────────────────────────┘
+
+KEYBINDINGS:
+
+  Navigation:
+    tab       Switch between Jobs/Logs panels
+    ↑/k ↓/j   Move cursor (Jobs) or scroll (Logs)
+    g/G       First/last item or top/bottom of logs
+
+  Job Actions (in Jobs panel):
+    s         Stop job (SIGTERM)
+    S         Force kill job (SIGKILL)
+    r         Restart job
+    d         Delete stopped job
+    n         Start new job
+
+  Log Viewer (in Logs panel):
+    pgup/pgdn Page scroll
+    f         Toggle follow mode (auto-scroll)
+
+  Global:
+    a         Toggle all directories / current directory
+    ?         Show help overlay
+    q/esc     Quit
+
+Example:
+  gob tui
+"""
+        },
+        Spec { path: "daemon", usage: "daemon", short: "Run the gob daemon (internal use only)", long: "", hidden: true, flags: [Flag { name: "foreground", help: "Stay attached instead of starting in the background" }] },
+        Spec { path: "help", usage: "help [command]", short: "Help about any command", long: "" }
+    ]
+}

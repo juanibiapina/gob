@@ -1,0 +1,116 @@
+/// Watching a run from the outside: its log files, and whether it still goes.
+namespace gob.cli
+
+/// How often files are looked at for more.
+priv const LOOK_MS: i64 = 50
+/// A run without history is suspicious after this long.
+priv const DEFAULT_PATIENCE_MS: u64 = 5 * 60 * 1000
+/// Silence shorter than this is never suspicious.
+priv const SILENCE_MS: u64 = 60 * 1000
+
+/// A log file being read as it grows, each line marked with `prefix`.
+priv struct Tail { path: str, prefix: str, offset: u64 = 0, unfinished: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub struct Follower { priv tails: Vec<Tail> }
+
+pub fn Follower.new() -> Follower { Follower { tails: [] } }
+
+/// Follows both logs of a job. Files already followed are left as they are.
+pub fn Follower.add_job(mut f: Follower, job: gob.core.JobView) {
+    f.add(job.stdout_path, "[${job.id}] ")
+    f.add(job.stderr_path, "\u{1b}[33m[${job.id}]\u{1b}[0m ")
+}
+
+pub fn Follower.add(mut f: Follower, path: str, prefix: str) {
+    for t in f.tails { if t.path == path { return } }
+    f.tails.push(Tail { path: path.clone(), prefix: prefix.clone() })
+}
+
+/// Everything written since the last look. Lines come whole, so two streams never mix within one;
+/// with `all`, what is left without a line end comes too.
+pub fn Follower.read(mut f: Follower, all: bool) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..f.tails.len() {
+        let fresh = read_from(f.tails[i].path, f.tails[i].offset)
+        f.tails[i].offset += fresh.len()
+        if f.tails[i].prefix.is_empty() {
+            out.push_bytes(fresh.view_of())
+            continue
+        }
+        f.tails[i].unfinished.push_bytes(fresh.view_of())
+        if all && f.tails[i].unfinished.len() > 0 { f.tails[i].unfinished.push_byte('\n') }
+        let bytes = f.tails[i].unfinished.view_of()
+        let from: u64 = 0
+        for at in 0..bytes.len() {
+            if bytes[at] != '\n' { continue }
+            out.push_str(f.tails[i].prefix)
+            out.push_bytes(bytes[from..at + 1])
+            from = at + 1
+        }
+        let rest = bytes[from..bytes.len()].to_vec()
+        f.tails[i].unfinished.clear()
+        f.tails[i].unfinished.push_bytes(rest)
+    }
+    out
+}
+
+priv fn read_from(path: str, offset: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return out }
+    defer std.sys.Fs.close_quiet(move fd)
+    while true {
+        let n = std.sys.Fs.read_at(fd, offset + out.len(), 256 * 1024, mut out) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Watched {
+    Finished
+    /// Ran longer than such runs do and said nothing for a while.
+    PossiblyStuck
+    /// The user pressed Ctrl-C; the job goes on.
+    LeftAlone
+}
+
+/// How long a run may take before silence makes it suspicious.
+pub fn patience_ms(expected_upper_ms: u64) -> u64 {
+    if expected_upper_ms == 0 { DEFAULT_PATIENCE_MS } else { expected_upper_ms + SILENCE_MS }
+}
+
+priv fn log_size(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.len, .None => 0 }
+}
+
+/// Waits until the run of `job` ends, printing its output as it comes if `show`.
+pub fn watch(job: gob.core.JobView, show: bool) -> Watched
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, gob.procs.Procs }
+    fails { Failure }
+{
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Failure { why: "$e" } }
+    defer signals.close() catch { std.sys.IoError { .. } => {} }
+    let follower = Follower.new()
+    if show { follower.add_job(job) }
+    // A PID with its start time is this process and no later one.
+    let started = match gob.procs.Procs.find(job.pid) { .Some(p) => p.started_us, .None => 0 }
+    let patience = patience_ms(job.expected_upper_duration_ms)
+    let begin = std.time.Timer.start()
+    let quiet = std.time.Timer.start()
+    let size: u64 = 0
+    loop {
+        let alive = match gob.procs.Procs.find(job.pid) { .Some(p) => !p.zombie && p.started_us == started, .None => false }
+        // Asked before reading, so nothing written before the end is missed.
+        let news = follower.read(!alive)
+        if news.len() > 0 { print_bytes(news.view_of())? }
+        if !alive { return .Finished }
+        let now_size = log_size(job.stdout_path) + log_size(job.stderr_path)
+        if now_size != size {
+            size = now_size
+            quiet = std.time.Timer.start()
+        }
+        if begin.elapsed_ms() > patience && quiet.elapsed_ms() > SILENCE_MS { return .PossiblyStuck }
+        let got = std.sys.Signals.wait(signals, .Some((LOOK_MS * 1_000_000).to_u64())) catch { std.sys.IoError { .. } => .None }
+        if got is .Some(_) { return .LeftAlone }
+    }
+}
