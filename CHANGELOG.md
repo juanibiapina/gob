@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.10.1] - 2026-12-30
+
 ### Fixed
 
 - Treat a workspace reached through a symlink and its real path as the same workspace, so jobs started from either path are listed from both. Jobs saved under a symlink before upgrading move to the real path, and duplicates are merged with their run history.
