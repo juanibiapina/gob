@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Builds gob for one platform and packs it for a release.
+# Usage: scripts/package VERSION OS ARCH, such as: scripts/package 1.2.3 linux arm64
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+version=$1 os=$2 arch=$3
+case "$os-$arch" in
+  # Linked against musl, so one binary runs on every distribution.
+  linux-amd64) target=x86_64-unknown-linux-musl ;;
+  linux-arm64) target=aarch64-unknown-linux-musl ;;
+  darwin-amd64) target=x86_64-apple-darwin ;;
+  darwin-arm64) target=aarch64-apple-darwin ;;
+  *) echo "unknown platform $os-$arch" >&2; exit 1 ;;
+esac
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p dist "$work/completions"
+make build
+for shell in bash zsh fish; do dist/gob completion "$shell" >"$work/completions/gob.$shell"; done
+# Without this the binary would need a processor from the last ten years or so.
+BLOOD_CPU=generic blood build gob.cli.main --target "$target" -o "$work/gob"
+cp README.md LICENSE.md "$work"
+tar -czf "dist/gob_${version}_${os}_${arch}.tar.gz" -C "$work" gob README.md LICENSE.md completions

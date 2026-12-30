@@ -9,25 +9,65 @@ permissions:
   contents: write
 
 jobs:
-  goreleaser:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, os: linux, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
+          - { runner: macos-15, os: darwin, arch: arm64 }
+          - { runner: macos-15, os: darwin, arch: amd64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood
+        run: scripts/install-blood
+
+      - name: Install musl
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-dev
+
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          scripts/set-version "$version"
+          scripts/package "$version" ${{ matrix.os }} ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  release:
+    needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - uses: actions/download-artifact@v4
         with:
-          go-version-file: 'go.mod'
+          path: dist
+          merge-multiple: true
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          distribution: goreleaser
-          version: '~> v2'
-          args: release --clean
+      - name: Create the release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
+          prerelease=()
+          case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt \
+            --title "$GITHUB_REF_NAME" --generate-notes "${prerelease[@]}"
+
+      - name: Update the Homebrew formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tap=repos/juanibiapina/homebrew-taps/contents/Formula/gob.rb
+          scripts/homebrew-formula "$version" dist/checksums.txt > gob.rb
+          gh api --method PUT "$tap" \
+            -f message="Brew formula update for gob version $GITHUB_REF_NAME" \
+            -f content="$(base64 -w0 gob.rb)" \
+            -f sha="$(gh api "$tap" --jq .sha)"
