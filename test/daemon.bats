@@ -75,6 +75,21 @@ load test_helper
   assert_equal "$perms" "600"
 }
 
+@test "the runtime directory may be as deep as the system allows" {
+  # macOS takes socket paths of up to 103 characters, Linux a few more
+  export XDG_RUNTIME_DIR="$(cd "$(mktemp -d /tmp/gob.XXXXXX)" && pwd -P)"
+  local top="$XDG_RUNTIME_DIR"
+  local spare=$((103 - ${#XDG_RUNTIME_DIR} - ${#BATS_TEST_NUMBER} - 1 - 16))
+  XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR/$BATS_TEST_NUMBER$(printf 'd%.0s' $(seq "$spare"))"
+  assert_equal "$(printf %s "$(get_runtime_dir)/daemon.sock" | wc -c | tr -d ' ')" 103
+
+  run "$JOB_CLI" ping
+  assert_success
+  assert_output "pong"
+  "$JOB_CLI" shutdown
+  rm -rf "$top"
+}
+
 @test "PID file contains correct daemon PID" {
   "$JOB_CLI" ping
 

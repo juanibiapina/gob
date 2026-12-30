@@ -61,7 +61,7 @@ load 'test_helper'
 }
 
 @test "a program named by a relative path runs from the working directory" {
-  printf '#!/bin/sh\npwd\n' >here.sh
+  printf '#!/bin/sh\npwd -P\n' >here.sh
   chmod +x here.sh
   run "$JOB_CLI" run ./here.sh
   assert_success

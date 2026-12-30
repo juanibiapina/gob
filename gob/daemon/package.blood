@@ -3,7 +3,7 @@
 Package {
     name: "gob.daemon"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["umask"] }
     deps: [
         Dep { name: "gob.core", caps: [] }
         Dep { name: "gob.paths", caps: [.Env, .Fs, .Process] }
