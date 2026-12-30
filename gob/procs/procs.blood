@@ -1,0 +1,84 @@
+namespace gob.procs
+
+/// One process at one instant.
+@derive(Copy, Eq, Show)
+pub struct Proc {
+    pub pid: u32
+    pub parent: u32
+    pub group: u32
+    /// Microseconds since the Unix epoch. With the PID it names one process for good: a reused PID
+    /// starts later.
+    pub started_us: u64
+    /// Ended, but not yet collected by its parent.
+    pub zombie: bool
+}
+
+/// A TCP socket waiting for connections.
+@derive(Eq, Show)
+pub struct Listener {
+    pub port: u16
+    pub protocol: str
+    pub address: str
+}
+
+/// The machine's process table and signals.
+pub service Procs {
+    fn table() -> Vec<Proc> fails { std.sys.IoError };
+    fn find(pid: u32) -> Option<Proc>;
+    fn listeners(pid: u32) -> Vec<Listener>;
+    fn signal(pid: u32, signal: i32) fails { std.os.Errno };
+    fn signal_group(group: u32, signal: i32) fails { std.os.Errno };
+    /// A descriptor that becomes readable when child `pid` ends, where the system has one.
+    fn watch_exit(pid: u32) -> Option<std.os.Fd> from {};
+}
+
+pub shareable extern service Kill {
+    priv fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+}
+
+pub layer Procs.Live: Procs needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys, Kill, Darwin, Linux } {
+    fn table() -> Vec<Proc> fails { std.sys.IoError } {
+        if std.os.target() is .MacOs { darwin_table()? } else { linux_table()? }
+    }
+    fn find(pid: u32) -> Option<Proc> {
+        if std.os.target() is .MacOs { darwin_find(pid) } else { linux_find(pid, linux_boot_us()) }
+    }
+    fn listeners(pid: u32) -> Vec<Listener> {
+        if std.os.target() is .MacOs { darwin_listeners(pid) } else { linux_listeners(pid) }
+    }
+    fn signal(pid: u32, signal: i32) fails { std.os.Errno } {
+        let _ = Kill.kill(pid.to_i32(), signal)?
+    }
+    fn signal_group(group: u32, signal: i32) fails { std.os.Errno } {
+        let _ = Kill.kill(-group.to_i32(), signal)?
+    }
+    fn watch_exit(pid: u32) -> Option<std.os.Fd> {
+        if std.os.target() is .MacOs { darwin_watch_exit(pid) } else { linux_watch_exit(pid) }
+    }
+}
+
+/// `Procs.Live` and every foreign call under it, for the one place that wires the program.
+pub bundle Machine = { Procs.Live, std.os.Libc, std.os.KqueueSys, Kill, Darwin, Linux }
+
+/// `root` and everything that belongs to it: its descendants, and members of its process group
+/// that were handed to another parent when theirs died.
+pub fn tree_of(table: [Proc], root: u32) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    for p in table { if p.pid == root || p.group == root { out.push(p) } }
+    let next: u64 = 0
+    while next < out.len() {
+        let parent = out[next].pid
+        for p in table { if p.parent == parent && !out.contains(p) { out.push(p) } }
+        next += 1
+    }
+    out
+}
+
+/// The listening sockets of `root` and everything that belongs to it, with who holds each.
+pub fn tree_listeners(root: u32) -> Vec<(u32, Listener)> needs { Procs } fails { std.sys.IoError } {
+    let out: Vec<(u32, Listener)> = []
+    for p in tree_of(Procs.table()?, root) {
+        for l in Procs.listeners(p.pid) { out.push((p.pid, l.clone())) }
+    }
+    out
+}

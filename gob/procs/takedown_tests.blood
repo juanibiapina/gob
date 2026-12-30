@@ -1,0 +1,132 @@
+namespace gob.procs
+
+/// How a simulated process takes SIGTERM.
+@derive(Copy, Eq)
+priv enum Temper { Obeys, Ignores, ForksThenObeys }
+
+@derive(Copy)
+priv struct Actor { proc: Proc, temper: Temper, ours: bool }
+
+/// A machine where a process dies the moment it is told to, unless its temper says otherwise.
+priv struct World { actors: Vec<Actor>, next_pid: u32, clock_us: u64, strangers_hit: u64 }
+
+priv fn World.spawn(mut w: World, parent: u32, group: u32, temper: Temper, ours: bool) -> u32 {
+    w.next_pid += 1
+    w.clock_us += 5_000_000
+    let pid = w.next_pid
+    let own_group = if group == 0 { pid } else { group }
+    w.actors.push(Actor { proc: Proc { pid, parent, group: own_group, started_us: w.clock_us, zombie: false }, temper, ours })
+    pid
+}
+
+priv fn World.hit(mut w: World, at: u64, signal: i32) {
+    if !w.actors[at].ours { w.strangers_hit += 1 }
+    if signal == SIGCONT || w.actors[at].proc.zombie { return }
+    if signal != SIGKILL {
+        match w.actors[at].temper {
+            .Ignores => return,
+            .Obeys => {},
+            .ForksThenObeys => {
+                let _ = w.spawn(w.actors[at].proc.pid, w.actors[at].proc.group, .Obeys, true)
+            },
+        }
+    }
+    w.actors[at].proc.zombie = true
+    // Its children are handed to PID 1.
+    for i in 0..w.actors.len() { if w.actors[i].proc.parent == w.actors[at].proc.pid { w.actors[i].proc.parent = 1 } }
+}
+
+priv fn World.ours_alive(w: World) -> u64 {
+    let n: u64 = 0
+    for a in w.actors { if a.ours && !a.proc.zombie { n += 1 } }
+    n
+}
+
+priv layer Simulated(world: view Shared<Mutex<World>>): Procs {
+    fn table() -> Vec<Proc> { Shared.with_mutex(world) { w => [a.proc for a in w.actors] } }
+    fn find(pid: u32) -> Option<Proc> {
+        Shared.with_mutex(world) { w => for a in w.actors { if a.proc.pid == pid { break .Some(a.proc) } } else { .None } }
+    }
+    fn listeners(_pid: u32) -> Vec<Listener> { [] }
+    fn signal(pid: u32, signal: i32) {
+        Shared.with_mutex(world) { w =>
+            for i in 0..w.actors.len() { if w.actors[i].proc.pid == pid { w.hit(i, signal) } }
+        }
+    }
+    fn signal_group(group: u32, signal: i32) {
+        Shared.with_mutex(world) { w =>
+            for i in 0..w.actors.len() { if w.actors[i].proc.group == group { w.hit(i, signal) } }
+        }
+    }
+    fn watch_exit(_pid: u32) -> Option<std.os.Fd> { .None }
+}
+
+priv fn draw_temper(mut t: std.Tape) -> Temper { match t.pick(4) { 0 => .Ignores, 1 => .ForksThenObeys, _ => .Obeys } }
+
+/// A root with a random tree under it, some of it in groups of its own, among strangers.
+priv fn draw_world(mut t: std.Tape) -> (World, u32) {
+    let w = World { actors: [], next_pid: 100, clock_us: 1_000_000_000, strangers_hit: 0 }
+    let _ = w.spawn(1, 0, .Obeys, false)
+    let root = w.spawn(1, 0, draw_temper(mut t), true)
+    let members: Vec<u32> = [root]
+    for _ in 0..t.pick(8) {
+        let parent = members[t.pick(members.len())]
+        let group = if t.pick(3) == 0 { 0u32 } else { root }
+        members.push(w.spawn(parent, group, draw_temper(mut t), true))
+    }
+    let _ = w.spawn(1, 0, .Obeys, false)
+    (w, root)
+}
+
+/// Looks until the takedown is done, collecting the root when it dies as the daemon would.
+/// Answers when it finished, or `None` past `limit_ms`.
+priv fn drive(mut t: Takedown, root: u32, limit_ms: u64) -> Option<u64> needs { Procs } {
+    let now: u64 = 0
+    while now <= limit_ms {
+        if Procs.find(root) is .Some(p) && p.zombie { t.before_collecting() }
+        if t.look(now) is .Gone { return .Some(now) }
+        now += t.pause_ms()
+    }
+    .None
+}
+
+test "a stop leaves nothing behind and touches no stranger" {
+    verify.property(seed: 11, trials: 300) { mut tape =>
+        let (w, root) = draw_world(mut tape)
+        let force = tape.bool()
+        let world = Shared.new_mutex(move w)
+        let done = provide { Simulated(world) } {
+            let t = Takedown.of_child(root, force, 0)
+            drive(mut t, root, TERM_GRACE_MS + KILL_GRACE_MS)
+        }
+        let (alive, hit) = Shared.with_mutex(world) { w => (w.ours_alive(), w.strangers_hit) }
+        Shared.release_mutex(world)
+        done is .Some(_) && alive == 0 && hit == 0
+    }
+}
+
+test "SIGKILL waits for the grace period, and force cuts it short" {
+    let w = World { actors: [], next_pid: 100, clock_us: 0, strangers_hit: 0 }
+    let root = w.spawn(1, 0, .Ignores, true)
+    let world = Shared.new_mutex(move w)
+    defer Shared.release_mutex(world)
+    provide { Simulated(world) } {
+        let t = Takedown.of_child(root, false, 0)
+        assert t.look(TERM_GRACE_MS - 1) == .Waiting
+        assert Procs.find(root) is .Some(p) && !p.zombie
+        t.force(TERM_GRACE_MS - 1)
+        assert Procs.find(root) is .Some(p) && p.zombie
+    }
+}
+
+test "an orphan whose PID now names someone else is left alone" {
+    let w = World { actors: [], next_pid: 100, clock_us: 0, strangers_hit: 0 }
+    let stranger = w.spawn(1, 0, .Obeys, false)
+    let world = Shared.new_mutex(move w)
+    defer Shared.release_mutex(world)
+    provide { Simulated(world) } {
+        let t = Takedown.of_orphan(stranger, 60_000_000, 2_000, 0)
+        assert t.look(0) == .Gone
+    }
+    assert Shared.with_mutex(world) { w => w.strangers_hit } == 0
+}

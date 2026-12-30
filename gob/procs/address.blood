@@ -1,0 +1,39 @@
+namespace gob.procs
+
+priv fn ipv4_text(b: [u8]) -> str { "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+
+/// An IPv6 address the short way (RFC 5952): the longest run of zero groups becomes `::`.
+priv fn ipv6_text(b: [u8]) -> str {
+    let groups: Vec<u64> = [(b[i * 2].to_u64() << 8) | b[i * 2 + 1].to_u64() for i in 0u64..8]
+    let from: u64 = 8
+    let longest: u64 = 1
+    for i in 0u64..8 {
+        let n: u64 = 0
+        while i + n < 8 && groups[i + n] == 0 { n += 1 }
+        if n > longest { from = i; longest = n }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == from {
+            out.push("::")
+            i += longest
+            continue
+        }
+        if i > 0 && !out.ends_with(":") { out.push(":") }
+        push_hex(mut out, groups[i])
+        i += 1
+    }
+    out
+}
+
+priv fn push_hex(mut out: str, n: u64) {
+    let shift: u64 = 12
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    loop (at: u64 = shift) {
+        let digit = (n >> at) & 15
+        out.push("0123456789abcdef"[digit..digit + 1])
+        if at == 0 { break }
+        continue(at - 4)
+    }
+}

@@ -1,0 +1,10 @@
+/// The machine's processes: who is running, what they listen on, and ending a whole tree of them.
+Package {
+    name: "gob.procs"
+    caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["kill", "kqueue", "kevent64", "syscall", "sysctl", "proc_pidinfo", "proc_pidfdinfo"]
+    }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Process, .Clock, .Net, .Env, .Random, .Stdio]
+}

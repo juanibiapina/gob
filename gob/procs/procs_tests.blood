@@ -1,0 +1,82 @@
+namespace gob.procs
+
+test "a process table line with parentheses in the name is read by its last one" {
+    let tail = "Z 7 40 40 0 -1 4194304 1 0 0 0 5 3 0 0 20 0 1 0 250 1000 10"
+    let want = Proc { pid: 42, parent: 7, group: 40, started_us: 1_000_000 + 250 * TICK_US, zombie: true }
+    assert parse_stat("42 (a) R 1 () $tail", 1_000_000) == .Some(want)
+    assert parse_stat("", 0) is .None
+    assert parse_stat("42 (short) S 1", 0) is .None
+}
+
+test "listening sockets come out of the kernel's tables by inode" {
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0\n   1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 556 1 0\n   2: 0100007F:1F91 0100007F:0050 01 00000000:00000000 00:00000000 00000000  1000        0 555 1 0\n"
+    let inodes: Set<u64> = Set.new()
+    let _ = inodes.insert(555)
+    assert parse_net(table, "tcp", inodes) == [Listener { port: 8080, protocol: "tcp", address: "127.0.0.1" }]
+    let six = "h\n 0: 00000000000000000000000001000000:1F90 0:0 0A 0 0 0 0 0 555 1\n"
+    assert parse_net(six, "tcp6", inodes) == [Listener { port: 8080, protocol: "tcp6", address: "::1" }]
+}
+
+test "IPv6 addresses are written the short way" {
+    let zero: [u8; 16] = [0u8; 16]
+    assert ipv6_text(zero) == "::"
+    let doc: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0x0a]
+    assert ipv6_text(doc) == "2001:db8::1:0:0:a"
+}
+
+test "the real machine agrees about ourselves" {
+    provide { std.sys.Host, Machine } {
+        let me = std.sys.Process.pid()
+        let .Some(found) = Procs.find(me) else { fail NotFound {} }
+        assert found.pid == me && !found.zombie
+        let now_us = (std.sys.Clock.wall().ns / 1_000).to_u64()
+        assert found.started_us < now_us && now_us - found.started_us < 86_400_000_000
+        assert Procs.table()?.contains(found)
+    }
+}
+
+test "the real machine reports a socket we listen on" {
+    provide { std.sys.Host, Machine } {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move fd)?
+        let port = std.sys.Net.local_port(fd)?
+        assert Procs.listeners(std.sys.Process.pid()).contains(Listener { port, protocol: "tcp", address: "127.0.0.1" })
+    }
+}
+
+test "a real tree is found, ended and noticed" {
+    provide { std.sys.Host, Machine } {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 60 & sleep 60")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+        let pid = child.pid()
+        let size: u64 = 0
+        for _ in 0..200 {
+            size = tree_of(Procs.table() ?? [], pid).len()
+            if size == 3 { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let watch = Procs.watch_exit(pid)
+        let watched = watch is .Some(_)
+        if move watch is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        let t = Takedown.of_child(pid, false, 0)
+        while (Procs.find(pid) ?? Proc { pid, parent: 0, group: 0, started_us: 0, zombie: true }).zombie == false {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        t.before_collecting()
+        let exit = std.sys.IoChild.wait(move child)?
+        let verdict: Verdict = .Waiting
+        for _ in 0..200 {
+            verdict = t.look(0)
+            if verdict is .Gone { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert size == 3
+        assert watched
+        assert exit is .Signal { .. }
+        assert verdict is .Gone
+    }
+}
