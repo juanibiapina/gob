@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Runs a job with the gob in a package made by scripts/package, using a daemon of its own.
+# Usage: scripts/try-package dist/gob_1.2.3_linux_amd64.tar.gz
+set -euo pipefail
+
+work=$(mktemp -d)
+trap '"$work/gob" shutdown >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+tar -xzf "$1" -C "$work"
+export XDG_RUNTIME_DIR="$work/run" XDG_STATE_HOME="$work/state"
+"$work/gob" --version
+output=$("$work/gob" run echo "it works")
+echo "$output"
+grep -q "Exit code: 0" <<<"$output"
+"$work/gob" list --all | grep "echo it works"
+"$work/gob" shutdown
