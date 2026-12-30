@@ -1,0 +1,14 @@
+namespace gob.procs
+
+test "fuzz: the process table" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(200) } else { "${t.pick(99)} (${t.utf8(20)}) ${t.ascii(120)}" }
+    let r = parse_stat(text, 0)
+    assert r is .Some(_) || r is .None
+}
+
+test "fuzz: the socket table" (seed: u64, mut t: std.Tape) {
+    let inodes: Set<u64> = Set.new()
+    let _ = inodes.insert(1)
+    let found = parse_net("header\n 0: ${t.ascii(40)}:${t.ascii(6)} 0:0 0A 0 0 0 0 0 1\n${t.utf8(200)}", "tcp", inodes)
+    assert found.len() <= 2
+}

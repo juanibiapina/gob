@@ -58,6 +58,7 @@ priv layer Simulated(world: view Shared<Mutex<World>>): Procs {
             for i in 0..w.actors.len() { if w.actors[i].proc.group == group { w.hit(i, signal) } }
         }
     }
+    fn reset_signals() {}
     fn watch_exit(_pid: u32) -> Option<std.os.Fd> { .None }
 }
 

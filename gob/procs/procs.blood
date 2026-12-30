@@ -21,6 +21,11 @@ pub struct Listener {
     pub address: str
 }
 
+priv const SIGHUP: i32 = 1
+priv const SIGINT: i32 = 2
+priv const SIGQUIT: i32 = 3
+priv const SIG_DFL: u64 = 0
+
 /// The machine's process table and signals.
 pub service Procs {
     fn table() -> Vec<Proc> fails { std.sys.IoError };
@@ -28,12 +33,16 @@ pub service Procs {
     fn listeners(pid: u32) -> Vec<Listener>;
     fn signal(pid: u32, signal: i32) fails { std.os.Errno };
     fn signal_group(group: u32, signal: i32) fails { std.os.Errno };
+    /// Gives this process, and so everything it starts, the usual reactions to being asked to stop.
+    /// A shell that starts something in the background has it ignore Ctrl-C, for example.
+    fn reset_signals();
     /// A descriptor that becomes readable when child `pid` ends, where the system has one.
     fn watch_exit(pid: u32) -> Option<std.os.Fd> from {};
 }
 
 pub shareable extern service Kill {
     priv fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+    priv fn on_signal(signal: i32, action: u64) -> u64 = "signal";
 }
 
 pub layer Procs.Live: Procs needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys, Kill, Darwin, Linux } {
@@ -52,6 +61,7 @@ pub layer Procs.Live: Procs needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys, K
     fn signal_group(group: u32, signal: i32) fails { std.os.Errno } {
         let _ = Kill.kill(-group.to_i32(), signal)?
     }
+    fn reset_signals() { for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] { let _ = Kill.on_signal(signal, SIG_DFL) } }
     fn watch_exit(pid: u32) -> Option<std.os.Fd> {
         if std.os.target() is .MacOs { darwin_watch_exit(pid) } else { linux_watch_exit(pid) }
     }

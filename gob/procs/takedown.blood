@@ -6,6 +6,9 @@ priv const SIGCONT: i32 = if std.os.linux() { 18 } else { 19 }
 
 /// Processes may take this long to clean up after SIGTERM.
 priv const TERM_GRACE_MS: u64 = 10_000
+/// What a job leaves behind while it stops gets less. It may also have missed SIGTERM, which is lost
+/// on a process caught between fork and exec.
+priv const LATE_GRACE_MS: u64 = 2_000
 priv const KILL_GRACE_MS: u64 = 5_000
 /// Two start times this close are the same process: the database rounds, the kernel does not.
 priv const SAME_START_US: u64 = 2_000_000
@@ -149,6 +152,7 @@ pub fn Takedown.look(mut t: Takedown, now_ms: u64) -> Verdict needs { Procs } {
         if late.len() == 0 { return .Gone }
         // Forked while we were signalling the others.
         for p in late { let _ = try Procs.signal(p.pid, if t.stage is .Asking { .. } { SIGTERM } else { SIGKILL }) }
+        if t.stage is .Asking { kill_at } { t.stage = .Asking { kill_at: std.num.min(kill_at, now_ms + LATE_GRACE_MS) } }
         return .Waiting
     }
     match t.stage {

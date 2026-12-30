@@ -28,6 +28,7 @@ pub fn Daemon.handle(mut d: Daemon, i: u64, line: str) needs { World } {
         .Ok(.Subscribe { workdir }) => {
             d.conns[i].say(gob.core.encode_answer(.Ok(gob.core.Data { message: .Some("subscribed") })))
             d.conns[i].purpose = .Subscribed { workdir }
+            d.log.info("subscriber added")
         },
     }
 }
