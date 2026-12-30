@@ -98,13 +98,19 @@ priv fn panel(mut g: terminal.Grid, a: Area, which: Panel, title: str, focus: Pa
     pen.write(mut g, title, words)
 }
 
+/// Keeps what follows inside `a`, until the clip is popped. In a small window a panel may have no room
+/// at all, and must not write over its neighbors.
+priv fn confine(mut g: terminal.Grid, a: Area) { terminal.push_clip(mut g, terminal.rect(a.x, a.y, a.w, a.h)) }
+
 /// Paints the whole screen.
 pub fn draw(s: State, mut g: terminal.Grid, now: gob.core.Stamp, now_ms: u64) {
     terminal.clear(mut g)
     terminal.hide_cursor(mut g)
     let l = s.layout()
     draw_info(s, mut g, l.info)
+    confine(mut g, l.jobs)
     draw_jobs(s, mut g, l.jobs)
+    terminal.pop_clip(mut g)
     if l.about is .Some(a) {
         frame(mut g, a, ink(BLUE))
         let pen = Pen { x: a.x + 2, y: a.y, end: a.x + a.w }
@@ -114,8 +120,12 @@ pub fn draw(s: State, mut g: terminal.Grid, now: gob.core.Stamp, now_ms: u64) {
             line.write(mut g, shortened(job.description, line.end - line.x), terminal.default_style())
         }
     }
+    confine(mut g, l.ports)
     draw_ports(s, mut g, l.ports)
+    terminal.pop_clip(mut g)
+    confine(mut g, l.runs)
     draw_runs(s, mut g, l.runs, now)
+    terminal.pop_clip(mut g)
     draw_log(s, mut g, l.stdout, .Stdout, now)
     draw_log(s, mut g, l.stderr, .Stderr, now)
     draw_status(s, mut g, l.status, now_ms)
