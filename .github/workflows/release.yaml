@@ -10,38 +10,7 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      matrix:
-        include:
-          - { runner: ubuntu-latest, os: linux, arch: amd64 }
-          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
-          - { runner: ubuntu-latest, os: darwin, arch: arm64 }
-          - { runner: ubuntu-latest, os: darwin, arch: amd64 }
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Blood
-        run: scripts/install-blood
-
-      - name: Install musl
-        if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-dev
-
-      - name: Install the linker for macOS
-        if: matrix.os == 'darwin'
-        run: sudo apt-get update && sudo apt-get install -y lld
-
-      - name: Package
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          scripts/set-version "$version"
-          scripts/package "$version" ${{ matrix.os }} ${{ matrix.arch }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/*.tar.gz
+    uses: ./.github/workflows/build-and-test.yaml
 
   release:
     needs: build

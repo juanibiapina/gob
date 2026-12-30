@@ -15,11 +15,12 @@ git push origin v1.0.0
 ```
 
 The workflow automatically:
-- Builds binaries for Linux and macOS (amd64, arm64) with `scripts/package`, all on Linux
+- Runs the tests and builds binaries for Linux and macOS (amd64, arm64) with `scripts/package`, all on Linux. Pull requests do the same, and their runs keep the packages for download
+- Runs a job with each Linux binary. If anything fails up to here, nothing is published
 - Creates a GitHub release with the binaries and their checksums
 - Updates the formula in juanibiapina/homebrew-taps with `scripts/homebrew-formula`, except for pre-releases
 
-Nothing runs the macOS binaries before they are published, so try them by hand on a pre-release.
+Nothing runs the macOS binaries, so try them by hand, from a pull request or a pre-release.
 
 After pushing the tag, the coding agent should:
 1. Wait for the GitHub Actions workflow to complete successfully

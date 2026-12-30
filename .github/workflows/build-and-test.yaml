@@ -5,9 +5,14 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  # A release goes through all of this before it is published.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
@@ -22,3 +27,45 @@ jobs:
 
     - name: Test
       run: make test
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, os: linux, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
+          - { runner: ubuntu-latest, os: darwin, arch: arm64 }
+          - { runner: ubuntu-latest, os: darwin, arch: amd64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Blood
+      run: scripts/install-blood
+
+    - name: Install musl
+      if: matrix.os == 'linux'
+      run: sudo apt-get update && sudo apt-get install -y musl-dev
+
+    - name: Install the linker for macOS
+      if: matrix.os == 'darwin'
+      run: sudo apt-get update && sudo apt-get install -y lld
+
+    - name: Package
+      run: |
+        version=dev
+        if [ "$GITHUB_REF_TYPE" = tag ]; then
+          version="${GITHUB_REF_NAME#v}"
+          scripts/set-version "$version"
+        fi
+        scripts/package "$version" ${{ matrix.os }} ${{ matrix.arch }}
+
+    - name: Try the package
+      if: matrix.os == 'linux'
+      run: scripts/try-package dist/*.tar.gz
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.os }}-${{ matrix.arch }}
+        path: dist/*.tar.gz
