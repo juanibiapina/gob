@@ -82,7 +82,7 @@ pub struct State {
     pub note: Option<Note> = .None
     /// Goes up whenever the logs start over and must be read from the beginning.
     pub log_turn: u64 = 0
-    /// How many events have been taken in.
+    /// How many times what the daemon said before may have become outdated.
     priv heard: u64 = 0
 }
 
@@ -278,6 +278,8 @@ priv fn State.press_main(mut s: State, key: Key, now_ms: u64) -> Vec<Wish> {
             'n' => { s.modal = .NewJob(Field {}); return [] },
             'a' => {
                 s.everywhere = !s.everywhere
+                // Lists asked for until now are about other directories.
+                s.heard += 1
                 s.jobs = []
                 s.job_list = List { height: s.job_list.height }
                 let _ = s.changed_job()
@@ -482,6 +484,21 @@ priv fn selected_rows(p: LogPane, first: u64, last: u64) -> Vec<str> {
 /// Where job `id` is in the list.
 priv fn State.job_at(s: State, id: str) -> Option<u64> { s.jobs.find_index { job => job.id == id } }
 
+priv fn last_activity(job: gob.core.JobView) -> i64 {
+    let stamp = if job.started_at.is_empty() { job.created_at.clone() } else { job.started_at.clone() }
+    match (try gob.core.Stamp.parse(stamp)).ok() { .Some(at) => at.unix_ms, .None => 0 }
+}
+
+/// Puts the jobs in the daemon's order, the one that ran last on top, and keeps job `selected` under
+/// the cursor. Going by the jobs themselves, it does not matter in which order news arrives.
+priv fn State.arrange(mut s: State, selected: str) {
+    s.jobs.sort_by { a, b =>
+        let (x, y) = (last_activity(a), last_activity(b))
+        if x == y { a.id.cmp(b.id) } else { y.cmp(x) }
+    }
+    s.job_list.go(s.job_at(selected) ?? s.job_list.cursor, s.jobs.len())
+}
+
 /// Follows the daemon's news.
 priv fn State.hear(mut s: State, event: gob.core.Event, now_ms: u64) -> Vec<Wish> {
     s.heard += 1
@@ -490,9 +507,9 @@ priv fn State.hear(mut s: State, event: gob.core.Event, now_ms: u64) -> Vec<Wish
     match event.kind {
         .JobAdded => {
             if job.blocked || s.job_at(job.id) is .Some(_) { return [] }
-            put_first(mut s.jobs, job.clone())
+            s.jobs.push(job.clone())
             // A new job is what the user wants to see.
-            s.job_list = List { height: s.job_list.height }
+            s.arrange(job.id)
             return s.changed_job()
         },
         .JobRemoved => {
@@ -502,16 +519,10 @@ priv fn State.hear(mut s: State, event: gob.core.Event, now_ms: u64) -> Vec<Wish
             s.job_list.go(if cursor > at { cursor - 1 } else { cursor }, s.jobs.len())
             return if selected == job.id { s.changed_job() } else { [] }
         },
-        .JobStarted => if s.job_at(job.id) is .Some(at) {
-            // Up to the top, taking the selection along if it was there.
-            let _ = s.jobs.try_remove(at)
-            put_first(mut s.jobs, job.clone())
-            let to = s.job_at(selected) ?? 0
-            s.job_list.go(to, s.jobs.len())
-        },
         _ => if s.job_at(job.id) is .Some(at) {
             if job.blocked { return [s.list_jobs()] }
             s.jobs[at] = job.clone()
+            s.arrange(selected)
         },
     }
     if event.kind is .JobStopFailed { s.say("Stop failed: ${job.stop_error}", true, now_ms) }
