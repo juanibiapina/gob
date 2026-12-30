@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/juanibiapina/gob/internal/workspace"
-
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -22,6 +20,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/juanibiapina/gob/internal/daemon"
 	"github.com/juanibiapina/gob/internal/version"
+	"github.com/juanibiapina/gob/internal/workspace"
 )
 
 // Panel focus

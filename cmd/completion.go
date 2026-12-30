@@ -3,9 +3,8 @@ package cmd
 import (
 	"strings"
 
-	"github.com/juanibiapina/gob/internal/workspace"
-
 	"github.com/juanibiapina/gob/internal/daemon"
+	"github.com/juanibiapina/gob/internal/workspace"
 	"github.com/spf13/cobra"
 )
 

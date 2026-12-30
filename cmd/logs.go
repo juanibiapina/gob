@@ -6,10 +6,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/juanibiapina/gob/internal/workspace"
-
 	"github.com/juanibiapina/gob/internal/daemon"
 	"github.com/juanibiapina/gob/internal/tail"
+	"github.com/juanibiapina/gob/internal/workspace"
 	"github.com/spf13/cobra"
 )
 

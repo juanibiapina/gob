@@ -6,10 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/juanibiapina/gob/internal/workspace"
-
 	"github.com/juanibiapina/gob/internal/daemon"
 	"github.com/juanibiapina/gob/internal/tui"
+	"github.com/juanibiapina/gob/internal/workspace"
 	"github.com/spf13/cobra"
 )
 
