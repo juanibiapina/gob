@@ -305,18 +305,15 @@ func (s *Store) ResolveWorkdirs() error {
 func mergeJob(tx *sql.Tx, fromID, intoID string) error {
 	if _, err := tx.Exec(`
 		UPDATE jobs SET
-			run_count = jobs.run_count + old.run_count,
-			success_count = jobs.success_count + old.success_count,
-			failure_count = jobs.failure_count + old.failure_count,
-			success_total_duration_ms = jobs.success_total_duration_ms + old.success_total_duration_ms,
-			failure_total_duration_ms = jobs.failure_total_duration_ms + old.failure_total_duration_ms,
-			min_duration_ms = MIN(COALESCE(jobs.min_duration_ms, old.min_duration_ms), COALESCE(old.min_duration_ms, jobs.min_duration_ms)),
-			max_duration_ms = MAX(COALESCE(jobs.max_duration_ms, old.max_duration_ms), COALESCE(old.max_duration_ms, jobs.max_duration_ms)),
-			description = COALESCE(jobs.description, old.description),
-			blocked = MAX(jobs.blocked, old.blocked)
-		FROM jobs AS old
-		WHERE jobs.id = ? AND old.id = ?
-	`, intoID, fromID); err != nil {
+			(run_count, success_count, failure_count, success_total_duration_ms, failure_total_duration_ms,
+				min_duration_ms, max_duration_ms, blocked) = (
+				SELECT SUM(run_count), SUM(success_count), SUM(failure_count), SUM(success_total_duration_ms), SUM(failure_total_duration_ms),
+					MIN(min_duration_ms), MAX(max_duration_ms), MAX(blocked)
+				FROM jobs WHERE id IN (?1, ?2)
+			),
+			description = COALESCE(description, (SELECT description FROM jobs WHERE id = ?1))
+		WHERE id = ?2
+	`, fromID, intoID); err != nil {
 		return err
 	}
 

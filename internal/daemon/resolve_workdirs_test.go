@@ -27,24 +27,26 @@ func TestLoadMovesJobsFromSymlinkToRealPath(t *testing.T) {
 	missing := filepath.Join(dir, "missing")
 
 	jm, executor := newEstimateTestManager(t, store)
-	add := func(name, workdir string, blocked bool) *Job {
+	add := func(name, workdir string) *Job {
 		t.Helper()
 		job, _, err := jm.AddJob([]string{name}, workdir, "", false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		finishOnItsOwn(t, jm, executor, job.ID)
-		if blocked {
-			if _, err := db.Exec("UPDATE jobs SET blocked = 1, description = 'careful' WHERE id = ?", job.ID); err != nil {
-				t.Fatal(err)
-			}
-		}
 		return job
 	}
-	moved := add("only-link", link, false)
-	duplicate := add("both", link, true)
-	kept := add("both", real, false)
-	unresolvable := add("gone", missing, false)
+	moved := add("only-link", link)
+	duplicate := add("both", link)
+	kept := add("both", real)
+	unresolvable := add("gone", missing)
+	if _, err := db.Exec("UPDATE jobs SET blocked = 1, description = 'careful', min_duration_ms = 5, max_duration_ms = 90 WHERE id = ?", duplicate.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Exec("UPDATE jobs SET min_duration_ms = NULL, max_duration_ms = NULL WHERE id = ?", kept.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	// The second load checks that the changes were persisted.
 	var reloaded *JobManager
@@ -71,6 +73,9 @@ func TestLoadMovesJobsFromSymlinkToRealPath(t *testing.T) {
 	}
 	if merged.RunCount != 2 || merged.SuccessCount != 2 || !merged.Blocked || merged.Description != "careful" {
 		t.Fatalf("merged job lost data: %+v", merged)
+	}
+	if merged.MinDurationMs != 5 || merged.MaxDurationMs != 90 {
+		t.Fatalf("got durations %d-%d ms, want 5-90", merged.MinDurationMs, merged.MaxDurationMs)
 	}
 	if runs, err := reloaded.ListRunsForJob(kept.ID); err != nil || len(runs) != 2 {
 		t.Fatalf("got %d runs (err %v), want 2", len(runs), err)
