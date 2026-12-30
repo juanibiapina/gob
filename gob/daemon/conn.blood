@@ -1,0 +1,102 @@
+namespace gob.daemon
+
+/// Nobody sends a request this large by accident.
+priv const MAX_REQUEST: u64 = 16 * 1024 * 1024
+/// A subscriber this far behind is cut off; it reconnects and asks for the state afresh.
+priv const MAX_BACKLOG: u64 = 4 * 1024 * 1024
+
+/// What a connection is for right now.
+pub enum Purpose {
+    /// Sending its request.
+    Asking
+    /// Its answer comes once some runs have stopped.
+    Waiting(Wait)
+    /// Hears every event of a directory, or of all when empty.
+    Subscribed { workdir: str }
+    /// Gets what is left to send and is closed.
+    Leaving
+}
+
+/// An answer that has to wait.
+pub enum Wait {
+    Stop { run_id: str, answer: gob.core.Data }
+    Restart { run_id: str, job_id: str, env: Vec<str> }
+    StopAll { run_ids: Vec<str> }
+}
+
+pub linear struct Conn {
+    fd: std.os.Fd
+    token: u64
+    purpose: Purpose
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    /// The other side will send nothing more.
+    deaf: bool
+    /// The system can take more; unknown until a send says otherwise.
+    blocked: bool
+}
+
+pub fn Conn.new(move fd: std.os.Fd, token: u64) -> Conn {
+    Conn {
+        fd: move fd, token, purpose: .Asking, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0
+        deaf: false, blocked: false
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, token: _, purpose: _, inbox: _, outbox: _, sent: _, deaf: _, blocked: _ } = move c
+    let _ = try std.sys.Net.close(move fd)
+}
+
+pub fn Conn.say(mut c: Conn, line: str) {
+    c.outbox.push_str(line)
+    c.outbox.push_byte('\n')
+}
+
+/// Sends an answer and ends the conversation.
+pub fn Conn.answer(mut c: Conn, answer: Result<gob.core.Data, str>) {
+    c.say(gob.core.encode_answer(answer))
+    c.purpose = .Leaving
+}
+
+pub fn Conn.backlog(c: Conn) -> u64 { c.outbox.len() - c.sent }
+
+/// Takes in what has arrived. Answers false when the connection broke.
+pub fn Conn.receive(mut c: Conn) -> bool needs { std.sys.Net } {
+    while !c.deaf && c.inbox.len() <= MAX_REQUEST {
+        let n = std.sys.Net.recv_upto(c.fd, mut c.inbox, 64 * 1024) catch {
+            std.sys.IoError { kind, .. } => return kind is .WouldBlock,
+        }
+        if n == 0 { c.deaf = true }
+    }
+    c.inbox.len() <= MAX_REQUEST
+}
+
+/// Sends as much as the system takes. Answers false when the connection broke.
+pub fn Conn.send(mut c: Conn) -> bool needs { std.sys.Net } {
+    c.blocked = false
+    while c.backlog() > 0 {
+        c.sent += std.sys.Net.send_from(c.fd, c.outbox, c.sent) catch {
+            std.sys.IoError { kind, .. } => {
+                c.blocked = true
+                return kind is .WouldBlock
+            },
+        }
+    }
+    c.outbox.clear()
+    c.sent = 0
+    true
+}
+
+/// The request, once all of it has arrived: one line, or everything up to the end of input.
+pub fn Conn.take_request(mut c: Conn) -> Option<str> {
+    let bytes = c.inbox.view_of()
+    let end: u64 = for i in 0..bytes.len() { if bytes[i] == '\n' { break i } } else {
+        if !c.deaf || bytes.len() == 0 { return .None }
+        bytes.len()
+    }
+    let line = std.text.from_utf8_lossy(bytes[0..end])
+    c.inbox.clear()
+    .Some(line)
+}

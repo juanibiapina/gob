@@ -1,0 +1,31 @@
+namespace gob.daemon
+
+/// The daemon's own log, started afresh by every daemon.
+pub linear struct Log { fd: std.os.Fd }
+
+pub fn Log.open(path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_path = std.path.OsPath.from_str(path)
+    Log { fd: std.sys.Fs.open_mode_os(os_path, .Truncate, 0o600)? }
+}
+
+pub fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { fd } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn Log.write(l: Log, level: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    // A log that cannot be written must not take the jobs down with it.
+    let _ = try std.sys.Fs.write_all(l.fd, "time=${now().text()} level=$level msg=${std.json.encode(message)}\n")
+}
+
+pub fn Log.info(l: Log, message: str) needs { std.sys.Fs, std.sys.Clock } { l.write("INFO", message) }
+pub fn Log.warn(l: Log, message: str) needs { std.sys.Fs, std.sys.Clock } { l.write("WARN", message) }
+
+/// The wall clock in the machine's own time zone.
+pub fn now() -> gob.core.Stamp needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    gob.core.Stamp { unix_ms: t.ns / 1_000_000, offset_s: std.sys.Clock.zone_offset(t) ?? 0 }
+}
+
+/// Milliseconds on a clock that never jumps, for deadlines.
+priv fn ticks_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }

@@ -1,0 +1,5 @@
+namespace gob.core
+
+/// Set to the tag by `scripts/set-version` when a release is built. A client and a daemon only talk
+/// when theirs are equal.
+pub const VERSION: str = "dev"

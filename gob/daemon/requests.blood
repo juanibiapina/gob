@@ -1,0 +1,198 @@
+namespace gob.daemon
+
+/// What a request comes to.
+pub enum Reply {
+    Now(gob.core.Data)
+    Later(Wait)
+    Subscribe { workdir: str }
+}
+
+pub struct Failure { why: str }
+
+priv fn refused(r: gob.core.Refusal) -> Failure { Failure { why: "$r" } }
+
+/// Reads the request on connection `i` and answers it, or arranges for a later answer.
+pub fn Daemon.handle(mut d: Daemon, i: u64, line: str) needs { World } {
+    let request = gob.core.Request.decode(line) catch { e => {
+        d.log.warn("bad request: $e")
+        d.conns[i].answer(.Err("$e"))
+        return
+    } }
+    match try d.reply_to(request) {
+        .Err(e) => d.conns[i].answer(.Err(e.why)),
+        .Ok(.Now(data)) => d.conns[i].answer(.Ok(data)),
+        .Ok(.Later(wait)) => {
+            d.conns[i].purpose = .Waiting(wait)
+            d.settle(i)
+        },
+        .Ok(.Subscribe { workdir }) => {
+            d.conns[i].say(gob.core.encode_answer(.Ok(gob.core.Data { message: .Some("subscribed") })))
+            d.conns[i].purpose = .Subscribed { workdir }
+        },
+    }
+}
+
+pub fn Daemon.refuse_when_closing(d: Daemon) fails { Failure } {
+    if d.mood is .Closing { fail Failure { why: "daemon is shutting down" } }
+}
+
+priv fn job_data(view: gob.core.JobView) -> gob.core.Data { gob.core.Data { job: .Some(view.clone()) } }
+
+pub fn Daemon.reply_to(mut d: Daemon, request: gob.core.Request) -> Reply needs { World } fails { Failure } {
+    let fx: Vec<gob.core.Effect> = []
+    match request {
+        .Ping => .Now(gob.core.Data { message: .Some("pong") }),
+        .Version => .Now(gob.core.Data { version: .Some(gob.core.VERSION) }),
+        .Shutdown => {
+            d.begin_closing()
+            .Now(gob.core.Data { message: .Some("shutting down") })
+        },
+        .Subscribe { workdir } => {
+            d.refuse_when_closing()?
+            .Subscribe { workdir: workdir.clone() }
+        },
+        .List { workdir } => .Now(gob.core.Data { jobs: .Some(d.jobs.list(workdir)) }),
+        .GetJob { job_id } | .Stats { job_id } => .Now(job_data(d.jobs.view(job_id) catch { r => fail refused(r) })),
+        .Runs { job_id } => .Now(gob.core.Data { runs: .Some(d.jobs.runs(job_id, now()) catch { r => fail refused(r) }) }),
+        .Add { command, workdir, description, blocked, env } => {
+            d.refuse_when_closing()?
+            let added = try d.jobs.add(command, workdir, description, blocked, now(), draw(), mut fx)
+            // A refused add may still have changed or created the job.
+            d.carry_out(mut fx)
+            match move added {
+                .Err(r) => fail refused(r),
+                .Ok(.AlreadyRunning(id)) => {
+                    .Now(gob.core.Data { action: .Some("already_running"), ..job_data(d.jobs.view(id) catch { r => fail refused(r) }) })
+                },
+                .Ok(.Start(launch)) => {
+                    let action = if launch.is_fresh() { "created" } else { "started" }
+                    let view = d.start_now(move launch, env)?
+                    .Now(gob.core.Data { action: .Some(action), ..job_data(view) })
+                },
+            }
+        },
+        .Create { command, workdir, description, blocked } => {
+            let created = try d.jobs.create(command, workdir, description, blocked, now(), draw(), mut fx)
+            d.carry_out(mut fx)
+            let id = match created { .Ok(id) => id, .Err(r) => fail refused(r) }
+            .Now(job_data(d.jobs.view(id) catch { r => fail refused(r) }))
+        },
+        .Start { job_id, env } => {
+            d.refuse_when_closing()?
+            let launch = d.jobs.start(job_id) catch { r => fail refused(r) }
+            .Now(job_data(d.start_now(move launch, env)?))
+        },
+        .Restart { job_id, env } => {
+            d.refuse_when_closing()?
+            let .Some(job) = d.jobs.find(job_id) else { fail refused(.JobNotFound(job_id.clone())) }
+            if job.blocked { fail refused(.Blocked { description: job.description.clone() }) }
+            match d.begin_stop(job_id, false) catch { r => fail refused(r) } {
+                (.Some(run_id), _) => .Later(.Restart { run_id, job_id: job_id.clone(), env: env.clone() }),
+                (.None, _) => {
+                    let launch = d.jobs.start(job_id) catch { r => fail refused(r) }
+                    .Now(job_data(d.start_now(move launch, env)?))
+                },
+            }
+        },
+        .Stop { job_id, force } => {
+            let (run, pid) = d.begin_stop(job_id, force) catch { r => fail refused(r) }
+            let answer = gob.core.Data { job_id: .Some(job_id.clone()), pid: .Some(pid), force: .Some(force) }
+            match run { .Some(run_id) => .Later(.Stop { run_id, answer }), .None => .Now(answer) }
+        },
+        .StopRequest { job_id, force } => {
+            let (_, pid) = d.begin_stop(job_id, force) catch { r => fail refused(r) }
+            let status = (d.jobs.view(job_id) catch { r => fail refused(r) }).status
+            .Now(gob.core.Data { job_id: .Some(job_id.clone()), pid: .Some(pid), status: .Some(status) })
+        },
+        .StopAll => {
+            let run_ids: Vec<str> = []
+            for id in d.jobs.running_ids("") {
+                if (d.begin_stop(id, false) catch { r => fail refused(r) }).0 is .Some(run_id) { run_ids.push(run_id) }
+            }
+            .Later(.StopAll { run_ids })
+        },
+        .Signal { job_id, signal } => {
+            let pid = d.jobs.signal(job_id, now(), mut fx) catch { r => fail refused(r) }
+            d.carry_out(mut fx)
+            gob.procs.Procs.signal_group(pid, signal) catch {
+                std.os.Errno { code } => if code != std.os.ESRCH {
+                    fail Failure { why: "failed to send signal: ${std.sys.io_of(code, "").kind}" }
+                },
+            }
+            .Now(gob.core.Data { job_id: .Some(job_id.clone()), pid: .Some(pid), signal: .Some(signal) })
+        },
+        .Remove { job_id } => {
+            let pid = d.jobs.remove(job_id, mut fx) catch { r => fail refused(r) }
+            d.carry_out(mut fx)
+            .Now(gob.core.Data { job_id: .Some(job_id.clone()), pid: .Some(pid) })
+        },
+        .RemoveRun { run_id } => {
+            d.jobs.remove_run(run_id, mut fx) catch { r => fail refused(r) }
+            d.carry_out(mut fx)
+            .Now(gob.core.Data { run_id: .Some(run_id.clone()) })
+        },
+        .JobPorts { job_id } => .Now(gob.core.Data { ports: std.json.encode(d.ports_of(job_id)?) }),
+        .AllPorts { workdir } => {
+            let all: Vec<gob.core.JobPorts> = []
+            for id in d.jobs.running_ids(workdir) { all.push(d.ports_of(id)?) }
+            .Now(gob.core.Data { ports: std.json.encode(all) })
+        },
+    }
+}
+
+/// A random number for picking a job ID.
+priv fn draw() -> u64 needs { std.sys.Random } {
+    let n: u64 = 0
+    for b in std.sys.Random.bytes(8) ?? [] { n = (n << 8) | b.to_u64() }
+    n
+}
+
+pub fn Daemon.start_now(mut d: Daemon, move launch: gob.core.Launch, env: Vec<str>) -> gob.core.JobView needs { World } fails { Failure } {
+    let id = d.begin_run(move launch, env)?
+    d.jobs.view(id) catch { r => fail refused(r) }
+}
+
+/// Looks at a job's sockets now.
+pub fn Daemon.ports_of(mut d: Daemon, job_id: str) -> gob.core.JobPorts needs { World } fails { Failure } {
+    let .Some((run_id, pid)) = d.jobs.scan_target(job_id) catch { r => fail refused(r) } else {
+        return gob.core.JobPorts { job_id: job_id.clone(), status: "stopped", message: "job is not running" }
+    }
+    let ports = scan(pid) catch { e => fail Failure { why: "failed to inspect processes: $e" } }
+    let fx: Vec<gob.core.Effect> = []
+    d.jobs.found_ports(run_id, ports, mut fx)
+    d.carry_out(mut fx)
+    gob.core.JobPorts { job_id: job_id.clone(), pid, ports }
+}
+
+/// Answers connection `i` if what it waits for has happened.
+pub fn Daemon.settle(mut d: Daemon, i: u64) needs { World } {
+    let .Waiting(wait) = d.conns[i].purpose else { return }
+    match wait.clone() {
+        .Stop { run_id, answer } => match d.jobs.stop_progress(run_id) {
+            .Pending => {},
+            .Stopped => d.conns[i].answer(.Ok(answer)),
+            .Failed(error) => d.conns[i].answer(.Err(error)),
+        },
+        .Restart { run_id, job_id, env } => match d.jobs.stop_progress(run_id) {
+            .Pending => {},
+            .Failed(error) => d.conns[i].answer(.Err(error)),
+            .Stopped => match try d.restart_now(job_id, env) {
+                .Ok(view) => d.conns[i].answer(.Ok(job_data(view))),
+                .Err(e) => d.conns[i].answer(.Err(e.why)),
+            },
+        },
+        .StopAll { run_ids } => {
+            let stopped: u64 = 0
+            for id in run_ids {
+                match d.jobs.stop_progress(id) { .Pending => return, .Stopped => stopped += 1, .Failed(_) => {} }
+            }
+            d.conns[i].answer(.Ok(gob.core.Data { stopped: .Some(stopped) }))
+        },
+    }
+}
+
+pub fn Daemon.restart_now(mut d: Daemon, job_id: str, env: Vec<str>) -> gob.core.JobView needs { World } fails { Failure } {
+    d.refuse_when_closing()?
+    let launch = d.jobs.start(job_id) catch { r => fail refused(r) }
+    d.start_now(move launch, env)?
+}

@@ -1,0 +1,50 @@
+namespace gob.daemon
+
+/// Why a command could not be started.
+pub struct SpawnFailed { why: str }
+
+/// The entries of a client's environment that a process can be given.
+priv fn usable_env(env: Vec<str>) -> Vec<str> {
+    [e.clone() for e in env if !e.starts_with("=") && e.contains("=") && !e.contains("\0")]
+}
+
+priv fn path_of(env: Vec<str>) -> str {
+    let path = "/usr/bin:/bin"
+    for e in env { if e.starts_with("PATH=") { path = e[5..e.len()].clone() } }
+    path
+}
+
+/// The file `program` names for someone in `workdir` with this `PATH`.
+priv fn find_program(program: str, workdir: str, path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if program.contains("/") {
+        return .Some(if program.starts_with("/") { program.clone() } else { std.path.join(workdir, program) })
+    }
+    let client = std.sys.EnvPatch.new().set("PATH", path) catch { std.Malformed { .. } => return .None }
+    let found = provide { std.sys.Env.Overlay(client) } { std.sys.which(program, .BinaryOnly) }?
+    // The system looks a bare name up with our own PATH. Where that gives the same file, keep the
+    // name the user typed, since programs show it.
+    if std.sys.which(program, .BinaryOnly) == .Some(found.clone()) { .Some(program.clone()) } else { .Some(found) }
+}
+
+/// Starts `launch` in a process group of its own, with exactly the client's environment.
+priv fn spawn(launch: gob.core.Launch, env: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { SpawnFailed }
+{
+    let env = usable_env(env)
+    let name = launch.command[0]
+    let program = find_program(name, launch.workdir, path_of(env)) ?? fail SpawnFailed {
+        why: "exec: \"$name\": executable file not found in $$PATH"
+    }
+    let cmd = std.sys.command(program)
+    for i in 1..launch.command.len() { std.sys.arg(mut cmd, launch.command[i]) }
+    std.sys.in_dir(mut cmd, launch.workdir)
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: launch.stdout_path.clone() }
+        stderr: .File { path: launch.stderr_path.clone() }
+        own_group: true
+        reset_sigpipe: true
+    }) catch { e => fail SpawnFailed { why: "failed to start process: $e" } }
+}

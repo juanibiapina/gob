@@ -1,0 +1,6 @@
+/// The jobs a project declares in `.config/gobfile.toml`.
+Package {
+    name: "gob.gobfile"
+    caps: [.Fs]
+    deps: [Dep { name: "toml", source: .Blood, caps: [] }]
+}

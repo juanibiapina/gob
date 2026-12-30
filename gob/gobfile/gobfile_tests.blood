@@ -1,0 +1,29 @@
+namespace gob.gobfile
+
+test "a gobfile says what to do with each job" {
+    let entries = parse("""
+[[job]]
+command = "npm run  dev"
+description = "Server"
+autostart = true
+
+[[job]]
+command = "make"
+
+[[job]]
+command = "make deploy"
+autostart = true
+blocked = true
+""")?
+    assert entries.len() == 3
+    assert entries[0] == Entry { command: "npm run  dev", description: "Server", policy: .Autostart }
+    assert entries[0].words() == ["npm", "run", "dev"]
+    assert entries[1].policy == .Manual
+    assert blocked_entry(entries, ["make", "deploy"]) is .Some(_)
+    assert blocked_entry(entries, ["make"]) is .None
+}
+
+test "a broken gobfile says where" {
+    let r = try parse("[[job]\n")
+    assert r is .Err(e) && "$e".starts_with("line 1: ")
+}

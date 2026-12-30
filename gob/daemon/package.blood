@@ -1,0 +1,13 @@
+/// The background process that owns every job. One thread and one loop: requests, child exits and
+/// timers are handled one at a time, so nothing here needs a lock.
+Package {
+    name: "gob.daemon"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "gob.core", caps: [] }
+        Dep { name: "gob.paths", caps: [.Env, .Fs, .Process] }
+        Dep { name: "gob.procs", caps: [.Fs], allow_ffi: true }
+        Dep { name: "gob.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

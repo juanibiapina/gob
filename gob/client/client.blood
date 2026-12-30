@@ -1,0 +1,188 @@
+namespace gob.client
+
+/// How long a daemon may take to come up; it first ends what a crashed one left behind.
+priv const START_MS: u64 = 30_000
+
+pub enum Error {
+    /// The daemon said no. Its words are meant for the user.
+    Refused(str)
+    Unreachable(str)
+    /// Both sides are fine but from different releases.
+    VersionMismatch { daemon: str }
+}
+
+impl Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Refused(why) | .Unreachable(why) => out.push(why),
+            .VersionMismatch { daemon } => {
+                out.push("version mismatch: daemon=$daemon, client=${gob.core.VERSION}\n")
+                out.push("Run 'gob shutdown' to stop the daemon, then run your command again.")
+            },
+        }
+    }
+}
+
+/// A daemon that was there a moment ago and speaks our version.
+pub struct Client { priv socket: str }
+
+/// What making or using a client touches.
+pub bundle World = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+
+/// Reaches the daemon, starting one if there is none.
+pub fn Client.connect(paths: gob.paths.Paths) -> Client needs { World } fails { Error } {
+    let c = Client.connect_any_version(paths)?
+    let answer = c.ask(.Version) catch {
+        // Daemons older than the version request.
+        Error.Refused(_) => gob.core.Data { version: .Some("(pre-version-negotiation)") },
+        e => fail e,
+    }
+    let daemon = answer.version ?? ""
+    if daemon != gob.core.VERSION { fail .VersionMismatch { daemon } }
+    c
+}
+
+/// Reaches whatever daemon there is, for requests every version understands.
+pub fn Client.connect_any_version(paths: gob.paths.Paths) -> Client needs { World } fails { Error } {
+    let c = Client { socket: paths.socket() }
+    if !c.is_served() { start_daemon(paths)? }
+    c
+}
+
+/// Whether anyone answers at the socket.
+pub fn Client.is_served(c: Client) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(c.socket) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => return true }
+    true
+}
+
+/// Starts a daemon in a session of its own and waits until it answers.
+pub fn start_daemon(paths: gob.paths.Paths) needs { World } fails { Error } {
+    paths.create() catch { e => fail .Unreachable("failed to start daemon: $e") }
+    let errors = "${paths.runtime}/daemon.stderr"
+    let program = std.sys.Process.self_path() catch { e => fail .Unreachable("failed to get executable path: $e") }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "daemon")
+    std.sys.arg(mut cmd, "--foreground")
+    std.sys.in_dir(mut cmd, "/")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: errors.clone() }
+        own_group: true, reset_sigpipe: true, detached: true
+    }) catch { e => fail .Unreachable("failed to start daemon: $e") }
+    let c = Client { socket: paths.socket() }
+    let give_up = std.sys.Clock.now() + START_MS * 1_000_000
+    let failure: Option<str> = loop {
+        if c.is_served() { break .None }
+        // A daemon that finds another one serving ends with success; keep waiting for that one.
+        let ended = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if ended is .Some(exit) && exit != .Code(0) {
+            break .Some((std.sys.Fs.read_text(errors) ?? "").trim().clone())
+        }
+        if std.sys.Clock.now() > give_up { break .Some("it does not answer") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) },
+    }
+    if failure is .Some(why) { fail .Unreachable("failed to start daemon: $why") }
+}
+
+/// One line at a time from a socket.
+priv linear struct Line { fd: std.os.Fd, inbox: std.bytes.Bytes }
+
+priv fn Line.open(socket: str) -> Line needs { std.sys.Unix } fails { Error } {
+    let fd = std.sys.Unix.connect(socket) catch { e => fail .Unreachable("failed to connect to daemon: $e") }
+    Line { fd: move fd, inbox: std.bytes.Bytes.new() }
+}
+
+priv fn Line.close(move l: Line) needs { std.sys.Net } {
+    let Line { fd, inbox: _ } = move l
+    std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn Line.say(l: Line, text: str) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(l.fd, "$text\n") catch { e => fail .Unreachable("failed to send request: $e") }
+}
+
+/// The next full line already received.
+priv fn Line.take(mut l: Line) -> Option<str> {
+    let bytes = l.inbox.view_of()
+    let end: u64 = for i in 0..bytes.len() { if bytes[i] == '\n' { break i } } else { return .None }
+    let line = std.text.from_utf8_lossy(bytes[0..end])
+    let rest = bytes[end + 1..bytes.len()].to_vec()
+    l.inbox.clear()
+    l.inbox.push_bytes(rest)
+    .Some(line)
+}
+
+/// The next line, waiting for it if the socket waits. `None` when the socket has nothing yet.
+priv fn Line.next(mut l: Line) -> Option<str> needs { std.sys.Net } fails { Error } {
+    loop {
+        if l.take() is .Some(line) { return .Some(line) }
+        let n = std.sys.Net.recv_upto(l.fd, mut l.inbox, 64 * 1024) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .None,
+            e => fail .Unreachable("lost the daemon: $e"),
+        }
+        if n == 0 { fail .Unreachable("the daemon closed the connection") }
+    }
+}
+
+priv fn Line.answer(mut l: Line) -> gob.core.Data needs { std.sys.Net } fails { Error } {
+    let line = l.next()? ?? ""
+    match gob.core.decode_answer(line) catch { e => fail .Unreachable("failed to decode response: $e") } {
+        .Ok(data) => data.clone(),
+        .Err(why) => fail .Refused(why.clone()),
+    }
+}
+
+/// Sends one request and waits for its answer.
+pub fn Client.ask(c: Client, request: gob.core.Request) -> gob.core.Data needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    let line = Line.open(c.socket)?
+    defer line.close()
+    line.say(request.encode())?
+    line.answer()?
+}
+
+/// Asks for something that comes back as one job.
+pub fn Client.ask_job(c: Client, request: gob.core.Request) -> gob.core.JobView needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    c.ask(request)?.job ?? fail .Unreachable("no job in response")
+}
+
+pub fn Client.list(c: Client, workdir: str) -> Vec<gob.core.JobView> needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    c.ask(.List { workdir: workdir.clone() })?.jobs ?? []
+}
+
+/// A stream of events, open until closed.
+pub linear struct Events { priv line: Line }
+
+/// Subscribes to a directory's events, or to all with an empty `workdir`. Everything that happens
+/// after this returns is in the stream.
+pub fn Client.subscribe(c: Client, workdir: str) -> Events needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    let line = Line.open(c.socket)?
+    errdefer line.close()
+    line.say(gob.core.Request.Subscribe { workdir: workdir.clone() }.encode())?
+    let _ = line.answer()?
+    Events { line: move line }
+}
+
+pub fn Events.close(move e: Events) needs { std.sys.Net } {
+    let Events { line } = move e
+    line.close()
+}
+
+/// From now on `next` answers at once, with `None` when nothing has happened.
+pub fn Events.stop_waiting(e: Events) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.set_nonblocking(e.line.fd, true) catch { e => fail .Unreachable("$e") }
+}
+
+pub fn Events.next(mut e: Events) -> Option<gob.core.Event> needs { std.sys.Net } fails { Error } {
+    let line = e.line.next()?
+    match line {
+        .Some(text) => .Some(std.json.decode<gob.core.Event>(text) catch { bad => fail .Unreachable("failed to decode event: $bad") }),
+        .None => .None,
+    }
+}
+
+/// This process's environment, for a job to run in.
+pub fn environment() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
