@@ -1,0 +1,116 @@
+/// Linux: `/proc` for processes and sockets, `pidfd` for exits. Parsing takes the bytes of a file,
+/// so tests feed it text on any machine.
+namespace gob.procs
+
+/// The unit of times in `/proc`, which the kernel fixes at 100 per second for user space.
+priv const TICK_US: u64 = 10_000
+priv const SYS_PIDFD_OPEN: i64 = 434
+priv const TCP_LISTEN_HEX: str = "0A"
+
+@target(os: "linux")
+pub shareable extern service Linux {
+    priv fn pidfd_open(number: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+priv fn read_proc(path: str) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    // A process may be gone between being listed and being read.
+    try { std.sys.Fs.read_into(path, mut buf)? } catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn words(line: str) -> Vec<str> { [w.clone() for w in line.split(" ") if !w.is_empty()] }
+
+/// The machine's boot time from `/proc/stat`, in microseconds since the Unix epoch.
+priv fn boot_us(stat: str) -> u64 {
+    for line in stat.lines() {
+        if line.starts_with("btime ") { return (std.num.parse_u64(line[6..line.len()].trim()) ?? 0) * 1_000_000 }
+    }
+    0
+}
+
+priv fn linux_boot_us() -> u64 needs { std.sys.Fs } { boot_us(read_proc("/proc/stat")) }
+
+priv fn number(word: str) -> u64 { std.num.parse_u64(word) ?? 0 }
+
+/// Reads `/proc/<pid>/stat`. The name sits between the first `(` and the last `)`, and a process
+/// may put parentheses in its own name.
+priv fn parse_stat(text: str, boot: u64) -> Option<Proc> {
+    let open = (try text.find(" (")).ok()?
+    let close = loop (i: u64 = text.len()) {
+        if i == 0 { return .None }
+        if text.byte(i - 1) == ')' { break i }
+        continue(i - 1)
+    }
+    let w = words(text[close..text.len()].trim())
+    if w.len() < 20 { return .None }
+    .Some(Proc {
+        pid: (std.num.parse_u64(text[0..open]) ?? return .None).to_u32(), parent: number(w[1]).to_u32(), group: number(w[2]).to_u32()
+        started_us: boot + number(w[19]) * TICK_US, zombie: w[0] == "Z" || w[0] == "X"
+    })
+}
+
+priv fn linux_find(pid: u32, boot: u64) -> Option<Proc> needs { std.sys.Fs } { parse_stat(read_proc("/proc/$pid/stat"), boot) }
+
+priv fn linux_table() -> Vec<Proc> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let boot = linux_boot_us()
+    let out: Vec<Proc> = []
+    for entry in std.sys.Fs.list("/proc")? {
+        if (try std.num.parse_u64(entry.name)).ok() is .Some(pid) {
+            if linux_find(pid.to_u32(), boot) is .Some(p) { out.push(p) }
+        }
+    }
+    out
+}
+
+/// The inode in a `/proc/<pid>/fd` link such as `socket:[12345]`.
+priv fn socket_inode(link: str) -> Option<u64> {
+    if !link.starts_with("socket:[") || !link.ends_with("]") { return .None }
+    (try std.num.parse_u64(link[8..link.len() - 1])).ok()
+}
+
+priv fn hex_value(text: str) -> Option<u64> {
+    let v: u64 = 0
+    for i in 0..text.len() { v = v * 16 + std.enc.hex_nibble(text.byte(i))?.to_u64() }
+    .Some(v)
+}
+
+/// The listening sockets in `/proc/net/tcp` or `tcp6` whose inode is in `inodes`. Addresses are
+/// 32-bit words in the machine's little-endian order; ports are plain hexadecimal.
+priv fn parse_net(table: str, protocol: str, inodes: Set<u64>) -> Vec<Listener> {
+    let out: Vec<Listener> = []
+    for line in table.lines() {
+        let w = words(line)
+        if w.len() < 10 || w[3] != TCP_LISTEN_HEX { continue }
+        if !inodes.contains(std.num.parse_u64(w[9]) ?? continue) { continue }
+        let colon = w[1].find(":") ?? continue
+        let bytes: Vec<u8> = []
+        for i in 0..colon / 8 {
+            let word = hex_value(w[1][i * 8..i * 8 + 8]) ?? continue
+            for k in 0u64..4 { bytes.push(((word >> (k * 8)) & 0xFF).to_u8()) }
+        }
+        let address = if bytes.len() == 16 { ipv6_text(bytes) } else if bytes.len() == 4 { ipv4_text(bytes) } else { continue }
+        let port = hex_value(w[1][colon + 1..w[1].len()]) ?? continue
+        out.push(Listener { port: port.to_u16(), protocol: protocol.clone(), address })
+    }
+    out
+}
+
+priv fn linux_listeners(pid: u32) -> Vec<Listener> needs { std.sys.Fs } {
+    let fds = std.sys.Fs.list("/proc/$pid/fd") catch { std.sys.IoError { .. } => return [] }
+    let inodes: Set<u64> = Set.new()
+    for fd in fds {
+        let link = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") catch { std.sys.IoError { .. } => continue }
+        if socket_inode(link) is .Some(inode) { let _ = inodes.insert(inode) }
+    }
+    if inodes.len() == 0 { return [] }
+    let out = parse_net(read_proc("/proc/$pid/net/tcp"), "tcp", inodes)
+    out.append_move(parse_net(read_proc("/proc/$pid/net/tcp6"), "tcp6", inodes))
+    out
+}
+
+priv fn linux_watch_exit(pid: u32) -> Option<std.os.Fd> needs { Linux } {
+    if !(std.os.target() is .Linux) { return .None }
+    let raw = Linux.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0) catch { std.os.Errno { .. } => return .None }
+    .Some(std.os.from_raw(raw.to_i32()))
+}

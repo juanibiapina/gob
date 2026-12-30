@@ -127,7 +127,11 @@ test "every request survives the wire on one line" {
 
 test "arbitrary text is refused or means one request" (seed: u64, mut t: std.Tape) {
     let text = t.utf8(200)
-    if (try Request.decode(text)).ok() is .Some(r) { assert Request.decode(r.encode())? == r }
+    let sound = match (try Request.decode(text)).ok() {
+        .None => true,
+        .Some(r) => (try Request.decode(r.encode())).ok() == .Some(r),
+    }
+    assert sound
 }
 
 test "requests from the Go client still decode" {

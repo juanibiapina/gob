@@ -1,0 +1,142 @@
+/// macOS: `sysctl` for the process table, `libproc` for sockets, `kqueue` for exits. The record
+/// layouts and socket decoding follow `bpm` from the Blood repository (MIT, Copyright (c) 2026
+/// Anomaly).
+namespace gob.procs
+
+/// `struct kinfo_proc` on 64-bit macOS, and where its fields sit.
+priv const KINFO_SIZE: u64 = 648
+priv const KI_START_S: u64 = 0
+priv const KI_START_US: u64 = 8
+priv const KI_STATE: u64 = 36
+priv const KI_PID: u64 = 40
+priv const KI_PARENT: u64 = 560
+priv const KI_GROUP: u64 = 564
+priv const SZOMB: u8 = 5
+
+priv const CTL_KERN: i32 = 1
+priv const KERN_PROC: i32 = 14
+priv const KERN_PROC_ALL: i32 = 0
+priv const KERN_PROC_PID: i32 = 1
+
+priv const PROC_PIDLISTFDS: i32 = 1
+priv const PROC_PIDFDSOCKETINFO: i32 = 3
+priv const FDINFO_SIZE: u64 = 8
+priv const FDTYPE_SOCKET: u32 = 2
+
+/// `struct socket_fdinfo` and its fields.
+priv const SOCKET_SIZE: u64 = 792
+priv const SI_FAMILY: u64 = 184
+priv const SI_KIND: u64 = 256
+priv const SI_LOCAL_PORT: u64 = 268
+priv const SI_ADDR6: u64 = 312
+priv const SI_ADDR4: u64 = 324
+priv const SI_TCP_STATE: u64 = 344
+priv const SOCKINFO_TCP: u32 = 2
+priv const TCP_LISTEN: u32 = 1
+priv const AF_INET6: u32 = 30
+
+priv const EVFILT_PROC: i16 = -5
+priv const NOTE_EXIT: u32 = 2_147_483_648
+
+@target(os: "macos")
+pub shareable extern service Darwin {
+    priv fn sysctl(mut name: [i32], @ptr mut out: [u8], mut len: u64, new: u64, new_len: u64) -> i32 fails { std.os.Errno } = "sysctl";
+    priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, mut out: [u8]) -> i32 = "proc_pidinfo";
+    priv fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidfdinfo";
+}
+
+priv fn le_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn kinfo(rec: [u8]) -> Proc {
+    let seconds = le_u32(rec, KI_START_S).to_u64() | (le_u32(rec, KI_START_S + 4).to_u64() << 32)
+    Proc {
+        pid: le_u32(rec, KI_PID), parent: le_u32(rec, KI_PARENT), group: le_u32(rec, KI_GROUP)
+        started_us: seconds * 1_000_000 + le_u32(rec, KI_START_US).to_u64(), zombie: rec[KI_STATE] == SZOMB
+    }
+}
+
+priv fn darwin_table() -> Vec<Proc> needs { Darwin } fails { std.sys.IoError } {
+    let out: Vec<Proc> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let room: u64 = 2_048
+    loop {
+        let buf = std.bytes.Bytes.zeroed(room * KINFO_SIZE)
+        let name: [i32; 3] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        let len = room * KINFO_SIZE
+        let slice = buf.slice_mut(0, len)
+        let errno: i32 = try { let _ = Darwin.sysctl(mut name, mut slice, mut len, 0, 0)?; 0 } catch { std.os.Errno { code } => code }
+        if errno == std.os.ENOMEM {
+            room *= 2
+            continue
+        }
+        if errno != 0 { fail std.sys.io_of(errno, "process table") }
+        for i in 0..len / KINFO_SIZE { out.push(kinfo(buf.view_of()[i * KINFO_SIZE..(i + 1) * KINFO_SIZE])) }
+        break
+    }
+    out
+}
+
+priv fn darwin_find(pid: u32) -> Option<Proc> needs { Darwin } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let buf = std.bytes.Bytes.zeroed(KINFO_SIZE)
+    let name: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid.to_i32()]
+    let len = KINFO_SIZE
+    let slice = buf.slice_mut(0, len)
+    let found = try { let _ = Darwin.sysctl(mut name, mut slice, mut len, 0, 0)?; len == KINFO_SIZE } catch { std.os.Errno { .. } => false }
+    if found { .Some(kinfo(buf.view_of())) } else { .None }
+}
+
+/// The TCP listener in a `struct socket_fdinfo`, if that is what it holds.
+priv fn darwin_listener(rec: [u8]) -> Option<Listener> {
+    if le_u32(rec, SI_KIND) != SOCKINFO_TCP || le_u32(rec, SI_TCP_STATE) != TCP_LISTEN { return .None }
+    let port = (rec[SI_LOCAL_PORT].to_u16() << 8) | rec[SI_LOCAL_PORT + 1].to_u16()
+    if le_u32(rec, SI_FAMILY) == AF_INET6 {
+        .Some(Listener { port, protocol: "tcp6", address: ipv6_text(rec[SI_ADDR6..SI_ADDR6 + 16]) })
+    } else {
+        .Some(Listener { port, protocol: "tcp", address: ipv4_text(rec[SI_ADDR4..SI_ADDR4 + 4]) })
+    }
+}
+
+priv fn darwin_listeners(pid: u32) -> Vec<Listener> needs { Darwin } {
+    let out: Vec<Listener> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let fds = std.bytes.Bytes.new()
+    let used: u64 = loop (room: u64 = 256) {
+        fds = std.bytes.Bytes.zeroed(room * FDINFO_SIZE)
+        let slice = fds.slice_mut(0, room * FDINFO_SIZE)
+        let n = Darwin.proc_pidinfo(pid.to_i32(), PROC_PIDLISTFDS, 0, mut slice)
+        if n <= 0 { return out }
+        if n.to_u64() < room * FDINFO_SIZE { break n.to_u64() }
+        continue(room * 2)
+    }
+    let rec = std.bytes.Bytes.zeroed(SOCKET_SIZE)
+    for i in 0..used / FDINFO_SIZE {
+        let fd = le_u32(fds.view_of(), i * FDINFO_SIZE).to_i32()
+        if le_u32(fds.view_of(), i * FDINFO_SIZE + 4) != FDTYPE_SOCKET { continue }
+        let slice = rec.slice_mut(0, SOCKET_SIZE)
+        if Darwin.proc_pidfdinfo(pid.to_i32(), fd, PROC_PIDFDSOCKETINFO, mut slice, SOCKET_SIZE.to_i32()) != SOCKET_SIZE.to_i32() { continue }
+        if darwin_listener(rec.view_of()) is .Some(l) && !out.contains(l) { out.push(l) }
+    }
+    out
+}
+
+/// A kernel queue holding one question: has `pid` ended?
+priv fn darwin_watch_exit(pid: u32) -> Option<std.os.Fd> needs { std.os.Libc, std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let raw = std.os.KqueueSys.kqueue() catch { std.os.Errno { .. } => return .None }
+    let fd = std.os.from_raw(raw)
+    let ask = std.os.Kevent64 {
+        ident: pid.to_u64(), filter: EVFILT_PROC, flags: std.os.EV_ADD | std.os.EV_ONESHOT, fflags: NOTE_EXIT, udata: 0
+    }
+    let receipt = ask
+    let ok = try {
+        std.sys.close_on_exec(raw)?
+        let _ = std.os.KqueueSys.kevent64_one(raw, ask, 1, mut receipt, 0, 0, .None)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if ok { return .Some(move fd) }
+    std.os.close_quiet(move fd)
+    .None
+}

@@ -1,0 +1,167 @@
+namespace gob.procs
+
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+priv const SIGCONT: i32 = if std.os.linux() { 18 } else { 19 }
+
+/// Processes may take this long to clean up after SIGTERM.
+priv const TERM_GRACE_MS: u64 = 10_000
+priv const KILL_GRACE_MS: u64 = 5_000
+/// Two start times this close are the same process: the database rounds, the kernel does not.
+priv const SAME_START_US: u64 = 2_000_000
+
+/// Who holds the process a takedown started from.
+@derive(Copy, Eq)
+priv enum Root {
+    /// Our own child, not collected yet, so its PID cannot belong to anyone else.
+    Child(u32)
+    /// Left behind by an earlier daemon; checked by start time before every signal.
+    Orphan { pid: u32, started_us: u64 }
+    Collected
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Sent SIGTERM; SIGKILL follows at `kill_at`.
+    Asking { kill_at: u64 }
+    /// Sent SIGKILL.
+    Killing { give_up_at: u64 }
+    /// Something survived even that. Only watching for it to go.
+    Watching
+}
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Waiting
+    Gone
+    /// These outlived SIGKILL. Told once; the takedown keeps watching.
+    Survived(Vec<u32>)
+}
+
+/// Ending a process and everything it started, one non-blocking look at a time.
+pub struct Takedown {
+    priv root: Root
+    priv stage: Stage
+    /// Every member ever seen, by PID and start time.
+    priv known: Vec<Proc>
+}
+
+/// Starts ending child `pid`, gently unless `force`.
+pub fn Takedown.of_child(pid: u32, force: bool, now_ms: u64) -> Takedown needs { Procs } {
+    begin(.Child(pid), force, TERM_GRACE_MS, now_ms)
+}
+
+/// Starts ending what is left of a run from an earlier daemon.
+pub fn Takedown.of_orphan(pid: u32, started_us: u64, grace_ms: u64, now_ms: u64) -> Takedown needs { Procs } {
+    begin(.Orphan { pid, started_us }, false, grace_ms, now_ms)
+}
+
+priv fn begin(root: Root, force: bool, grace_ms: u64, now_ms: u64) -> Takedown needs { Procs } {
+    let t = Takedown { root, stage: .Asking { kill_at: now_ms + grace_ms }, known: [] }
+    observe(mut t)
+    if force { kill_all(mut t, now_ms) } else { send(t, SIGTERM); send(t, SIGCONT) }
+    t
+}
+
+/// The root's PID while it still names the root.
+priv fn root_pid(t: Takedown) -> Option<u32> needs { Procs } {
+    match t.root {
+        .Child(pid) => .Some(pid),
+        .Orphan { pid, started_us } => {
+            let p = Procs.find(pid)?
+            let gap = if p.started_us > started_us { p.started_us - started_us } else { started_us - p.started_us }
+            if gap <= SAME_START_US { .Some(pid) } else { .None }
+        },
+        .Collected => .None,
+    }
+}
+
+priv fn is_same(a: Proc, b: Proc) -> bool { a.pid == b.pid && a.started_us == b.started_us }
+
+/// Known members that are still running. Zombies hold nothing, so they count as gone.
+priv fn survivors(t: Takedown) -> Vec<Proc> needs { Procs } {
+    let out: Vec<Proc> = []
+    for member in t.known {
+        if Procs.find(member.pid) is .Some(p) && is_same(p, member) && !p.zombie { out.push(p) }
+    }
+    out
+}
+
+/// Adds members started since the last look: whatever descends from a living member, and whoever
+/// is in a group a member led. A group outlives its leader, so it is how we find a child whose
+/// parent died before we saw either of them together.
+priv fn observe(mut t: Takedown) needs { Procs } {
+    let table = Procs.table() catch { std.sys.IoError { .. } => return }
+    if root_pid(t) is .Some(pid) { for p in tree_of(table, pid) { remember(mut t, p) } }
+    for member in survivors(t) { for p in tree_of(table, member.pid) { remember(mut t, p) } }
+    let leaders: Vec<Proc> = [m for m in t.known if m.pid == m.group]
+    for leader in leaders {
+        if is_taken_over(table, leader) { continue }
+        for p in table { if p.group == leader.pid { remember(mut t, p) } }
+    }
+}
+
+/// Whether the PID of `gone` now names another process.
+priv fn is_taken_over(table: [Proc], gone: Proc) -> bool {
+    for p in table { if p.pid == gone.pid && !is_same(p, gone) { return true } }
+    false
+}
+
+priv fn remember(mut t: Takedown, p: Proc) {
+    for old in t.known { if is_same(old, p) { return } }
+    t.known.push(p)
+}
+
+/// Signals the group, which reaches members we have not seen, then each member outside it.
+/// A process that ended meanwhile is what we want, so failures are left for the next look.
+priv fn send(t: Takedown, signal: i32) needs { Procs } {
+    let group = root_pid(t)
+    if group is .Some(pid) { let _ = try Procs.signal_group(pid, signal) }
+    for p in survivors(t) {
+        if group == .Some(p.group) { continue }
+        let _ = try Procs.signal(p.pid, signal)
+    }
+}
+
+priv fn kill_all(mut t: Takedown, now_ms: u64) needs { Procs } {
+    observe(mut t)
+    send(t, SIGKILL)
+    t.stage = .Killing { give_up_at: now_ms + KILL_GRACE_MS }
+}
+
+/// Stops waiting for a clean exit.
+pub fn Takedown.force(mut t: Takedown, now_ms: u64) needs { Procs } {
+    if t.stage is .Asking { .. } | .Watching { kill_all(mut t, now_ms) }
+}
+
+/// Call when the root has ended but before collecting it. This is the last moment its PID surely
+/// names it, and so the last chance to find children it started while it was being stopped.
+pub fn Takedown.before_collecting(mut t: Takedown) needs { Procs } {
+    observe(mut t)
+    t.root = .Collected
+}
+
+/// One look at what is left.
+pub fn Takedown.look(mut t: Takedown, now_ms: u64) -> Verdict needs { Procs } {
+    if survivors(t).len() == 0 {
+        observe(mut t)
+        let late = survivors(t)
+        if late.len() == 0 { return .Gone }
+        // Forked while we were signalling the others.
+        for p in late { let _ = try Procs.signal(p.pid, if t.stage is .Asking { .. } { SIGTERM } else { SIGKILL }) }
+        return .Waiting
+    }
+    match t.stage {
+        .Asking { kill_at } => { if now_ms >= kill_at { kill_all(mut t, now_ms) }; .Waiting },
+        .Killing { give_up_at } => if now_ms >= give_up_at {
+            t.stage = .Watching
+            .Survived([p.pid for p in survivors(t)])
+        } else {
+            .Waiting
+        },
+        .Watching => .Waiting,
+    }
+}
+
+/// How long to leave it before the next look.
+pub fn Takedown.pause_ms(t: Takedown) -> u64 { if t.stage is .Watching { 1_000 } else { 10 } }
