@@ -1,0 +1,46 @@
+/// Speed of what the daemon does most, with the history of a busy machine: 400 jobs, 20 runs each.
+namespace gob.core
+
+priv fn busy_registry() -> Registry {
+    let jobs: Vec<Job> = []
+    for j in 0u64..400 {
+        let history: Vec<EndedRun> = []
+        for r in 0u64..20 {
+            let started = Stamp { unix_ms: (1_790_000_000_000u64 + (j * 20 + r) * 60_000).to_i64() }
+            history.push(EndedRun {
+                info: RunInfo { id: "j$j-$r", pid: 1, stdout_path: "/state/gob/logs/j$j-$r.stdout.log", stderr_path: "/state/gob/logs/j$j-$r.stderr.log", started }
+                ended: Stamp { unix_ms: started.unix_ms + 1_000 + r.to_i64() }, exit: .Code(0), ending: .Natural
+            })
+        }
+        jobs.push(Job { id: "j$j", command: ["make", "target-$j"], workdir: "/work/${j % 20}", created: Stamp { unix_ms: 0 }, history })
+    }
+    Registry.new("/state/gob/logs", jobs)
+}
+
+/// `gob list` in one directory, up to the bytes on the socket.
+pub fn bench_list(mut b: std.perf.Bencher) -> u64 {
+    let r = busy_registry()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(encode_answer(.Ok(Data { jobs: .Some(r.list("/work/3")) })).len()) }
+    acc
+}
+
+/// `gob list --all`.
+pub fn bench_list_all(mut b: std.perf.Bencher) -> u64 {
+    let r = busy_registry()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(encode_answer(.Ok(Data { jobs: .Some(r.list("")) })).len()) }
+    acc
+}
+
+/// The duration estimate over as many runs as it ever looks at.
+pub fn bench_estimate(mut b: std.perf.Bencher) -> u64 {
+    let runs: Vec<EndedRun> = []
+    for i in 0i64..500 {
+        let started = Stamp { unix_ms: i * 100_000 }
+        runs.push(EndedRun { info: RunInfo { id: "a-$i", pid: 1, stdout_path: "", stderr_path: "", started }, ended: Stamp { unix_ms: started.unix_ms + i * 7 % 900 }, exit: .Code(0), ending: .Natural })
+    }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add((estimate(runs) ?? Estimate { typical_ms: 0, upper_ms: 0 }).typical_ms) }
+    acc
+}

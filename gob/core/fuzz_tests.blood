@@ -1,0 +1,20 @@
+/// Hostile input for everything that reads bytes from outside. A few seeds run with every test;
+/// `make fuzz` searches for as long as it is told to.
+namespace gob.core
+
+test "fuzz: requests" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(300) } else { "{\"type\":\"${t.ascii(8)}\",\"payload\":{${t.ascii(80)}}}" }
+    let again = match (try Request.decode(text)).ok() { .Some(r) => (try Request.decode(r.encode())).ok() == .Some(r), .None => true }
+    assert again
+}
+
+test "fuzz: answers" (seed: u64, mut t: std.Tape) {
+    let r = try decode_answer(t.utf8(300))
+    assert r is .Ok(_) || r is .Err(_)
+}
+
+test "fuzz: times" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(40) } else { "2026-0${t.pick(12)}-${t.pick(40)}T0${t.pick(10)}:${t.pick(70)}:00${t.ascii(8)}" }
+    let again = match (try Stamp.parse(text)).ok() { .Some(s) => (try Stamp.parse(s.text())).ok() == .Some(s), .None => true }
+    assert again
+}

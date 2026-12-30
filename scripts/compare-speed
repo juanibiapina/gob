@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Compares gob binaries side by side, each with a daemon of its own.
+Usage: scripts/compare-speed <gob> <gob>... [--jobs N] [--rounds N]"""
+
+import argparse
+import os
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+
+class Gob:
+    def __init__(self, binary):
+        self.binary = os.path.abspath(binary)
+        self.root = tempfile.mkdtemp(prefix="gobc.", dir="/tmp")
+        self.env = {**os.environ, "XDG_RUNTIME_DIR": f"{self.root}/run", "XDG_STATE_HOME": f"{self.root}/state"}
+
+    def __call__(self, *args):
+        return subprocess.run([self.binary, *args], env=self.env, cwd=self.root, capture_output=True, text=True, check=False)
+
+    def timed(self, *args):
+        start = time.perf_counter()
+        self(*args)
+        return (time.perf_counter() - start) * 1000
+
+    def daemon_memory_kb(self):
+        pid = open(f"{self.root}/run/gob/daemon.pid").read().strip()
+        return int(subprocess.run(["ps", "-o", "rss=", "-p", pid], capture_output=True, text=True).stdout)
+
+    def close(self):
+        self("shutdown")
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", nargs="+")
+    parser.add_argument("--jobs", type=int, default=200)
+    parser.add_argument("--rounds", type=int, default=50)
+    options = parser.parse_args()
+
+    gobs = [Gob(b) for b in options.binaries]
+    try:
+        samples = {}
+        for g in gobs:
+            samples[g, "first command (starts the daemon)"] = [g.timed("ping")]
+            for i in range(options.jobs):
+                g("run", "true", str(i))
+        for i in range(options.rounds):
+            # Taking turns, so a busy moment of the machine hits everyone.
+            for g in gobs:
+                samples.setdefault((g, "list"), []).append(g.timed("list"))
+                samples.setdefault((g, "run true"), []).append(g.timed("run", "true"))
+                samples.setdefault((g, "add"), []).append(g.timed("add", "sleep", "1000"))
+                job = g("list").stdout.split(":")[0]
+                samples.setdefault((g, "stop"), []).append(g.timed("stop", job))
+        names = list(dict.fromkeys(name for _, name in samples))
+        print(f"{'median ms':36}" + "".join(f"{b[-24:]:>26}" for b in options.binaries))
+        for name in names:
+            print(f"{name:36}" + "".join(f"{statistics.median(samples[g, name]):26.1f}" for g in gobs))
+        print(f"{'daemon memory, MB':36}" + "".join(f"{g.daemon_memory_kb() / 1024:26.1f}" for g in gobs))
+        print(f"{'binary, MB':36}" + "".join(f"{os.path.getsize(g.binary) / 1e6:26.1f}" for g in gobs))
+    finally:
+        for g in gobs:
+            g.close()
+
+
+main()
