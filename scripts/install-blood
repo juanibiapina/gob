@@ -5,7 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' workspace.blood)
 case "$(uname -sm)" in
-  "Darwin arm64") host=macos-arm64 ;;
   "Linux x86_64") host=linux-x86_64 ;;
   "Linux aarch64") host=linux-arm64 ;;
   *) echo "Blood has no release for $(uname -sm)" >&2; exit 1 ;;
