@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The C compiler Blood uses (as BLOOD_CC) to build for macOS on Linux. Needs clang and lld.
+# MACOS_SYSROOT must hold usr/lib/libSystem.tbd, which lists what macOS offers to programs.
+set -euo pipefail
+
+for arg in "$@"; do
+  case "$arg" in -c | --version | '-###') exec clang "$@" ;; esac
+done
+# Macs only run signed programs. The linker leaves room for the signature and Blood fills it in.
+exec clang -fuse-ld=lld -isysroot "$MACOS_SYSROOT" -Wl,-adhoc_codesign "$@"

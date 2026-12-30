@@ -14,11 +14,11 @@ git push origin v1.0.0
 ```
 
 The workflow automatically:
-- Builds binaries for Linux and macOS (amd64, arm64) with `scripts/package`
+- Builds binaries for Linux and macOS (amd64, arm64) with `scripts/package`, all on Linux
 - Creates a GitHub release with the binaries and their checksums
 - Updates the formula in juanibiapina/homebrew-taps with `scripts/homebrew-formula`, except for pre-releases
 
-Blood has no CI of its own for the macOS amd64 binary, so try that one by hand.
+Nothing runs the macOS binaries before they are published, so try them by hand on a pre-release.
 
 After pushing the tag, the coding agent should:
 1. Wait for the GitHub Actions workflow to complete successfully

@@ -19,6 +19,14 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p dist "$work/completions"
 make build
 for shell in bash zsh fish; do dist/gob completion "$shell" >"$work/completions/gob.$shell"; done
+if [ "$os" = darwin ] && [ "$(uname -s)" = Linux ]; then
+  # All gob needs from Apple is this list of system functions, which Zig publishes.
+  export MACOS_SYSROOT="$work/macos" BLOOD_CC="$PWD/scripts/cc-for-macos"
+  stub="$MACOS_SYSROOT/usr/lib/libSystem.tbd"
+  mkdir -p "$(dirname "$stub")"
+  curl -fsSL https://raw.githubusercontent.com/ziglang/zig/0.15.2/lib/libc/darwin/libSystem.tbd -o "$stub"
+  echo "4f96f1402e1950b1764ac6accd0d2b9c1ca197b7783caae5e838fd0a4b474028  $stub" | sha256sum -c - >&2
+fi
 # Without this the binary would need a processor from the last ten years or so.
 BLOOD_CPU=generic blood build gob.cli.main --target "$target" -o "$work/gob"
 cp README.md LICENSE.md "$work"
