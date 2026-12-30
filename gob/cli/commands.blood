@@ -211,7 +211,7 @@ priv fn settled(c: gob.client.Client, run: gob.core.JobView) -> gob.core.JobView
         if !job.stop_error.is_empty() { fail Failure { why: "stop failed: ${job.stop_error}" } }
         // Another run may already have begun; then this one is over too.
         if job.status == "stopped" || job.started_at != run.started_at { return job }
-        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.Clock.sleep(std.time.millis(2))
     }
 }
 
