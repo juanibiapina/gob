@@ -29,7 +29,7 @@ export XDG_STATE_HOME="${_GOB_DEV_DIR}/state"
 
 # Build the local version
 echo "Building gob..."
-(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && blood build gob.cli.main -o ./gob-dev) || {
+(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && scripts/build && cp dist/gob ./gob-dev) || {
     echo "Build failed!"
     return 1 2>/dev/null || exit 1
 }
