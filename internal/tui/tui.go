@@ -2482,6 +2482,7 @@ func (m Model) shortenPath(path string) string {
 	if err != nil {
 		return path
 	}
+	home = workspace.Resolve(home)
 	if strings.HasPrefix(path, home) {
 		return "~" + path[len(home):]
 	}
