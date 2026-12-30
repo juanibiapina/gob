@@ -1,7 +1,11 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/juanibiapina/gob/internal/workspace"
 )
 
 func TestLogPanelHeights_DefaultPanel(t *testing.T) {
@@ -227,5 +231,21 @@ func TestJobLifecycleCmd_ClaimsKeysWithZeroJobs(t *testing.T) {
 		if cmd != nil {
 			t.Errorf("zero jobs key %q: cmd non-nil, want nil", k)
 		}
+	}
+}
+
+func TestShortenPathWithSymlinkedHome(t *testing.T) {
+	dir := workspace.Resolve(t.TempDir())
+	real, link := filepath.Join(dir, "real"), filepath.Join(dir, "link")
+	if err := os.Mkdir(real, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", link)
+
+	if got := (Model{}).shortenPath(filepath.Join(real, "project")); got != "~/project" {
+		t.Fatalf("got %q, want ~/project", got)
 	}
 }
