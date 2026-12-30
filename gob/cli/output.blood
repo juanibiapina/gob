@@ -1,0 +1,52 @@
+namespace gob.cli
+
+/// Why a command failed. The text goes to stderr after `Error: `.
+pub struct Failure { why: str }
+
+pub fn print(text: str) needs { std.sys.Stdio } fails { Failure } { print_bytes(text)? }
+
+/// Writes to stdout. A reader that went away, as in `gob logs | head`, ends gob quietly.
+pub fn print_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail Failure { why: "" },
+        e => fail Failure { why: "failed to write output: $e" },
+    }
+}
+
+/// An indented JSON document, as every `--json` prints it.
+pub fn print_json(compact: str) needs { std.sys.Stdio } fails { Failure } {
+    print(std.json.format_pretty(compact) catch { bad => fail Failure { why: "$bad" } })?
+    print("\n")?
+}
+
+/// `text` followed by blanks up to `width` columns.
+priv fn cell(text: str, width: u64) -> str { padded(text, width) }
+
+/// A percentage without decimals.
+priv fn percent(p: f64) -> str { "${(p + 0.5).to_u64()}%" }
+
+pub fn expected_text(job: gob.core.JobView) -> Option<str> {
+    if job.expected_duration_ms == 0 { return .None }
+    let typical = gob.core.duration_text(job.expected_duration_ms)
+    .Some(if job.expected_upper_duration_ms > job.expected_duration_ms {
+        "~$typical (up to ${gob.core.duration_text(job.expected_upper_duration_ms)})"
+    } else {
+        "~$typical"
+    })
+}
+
+/// `running`, with how far along a job is that usually finishes on its own.
+pub fn running_text(job: gob.core.JobView, elapsed_ms: u64) -> str {
+    let typical = job.expected_duration_ms
+    let upper = job.expected_upper_duration_ms
+    if typical == 0 { return "running" }
+    if elapsed_ms < typical { return "running (${percent(elapsed_ms.to_f64() / typical.to_f64() * 100.0)})" }
+    if elapsed_ms < upper { return "running (past typical, up to ${gob.core.duration_text(upper)})" }
+    "running (longer than usual)"
+}
+
+/// Milliseconds since a time the daemon sent.
+pub fn since_ms(stamp: str) -> u64 needs { std.sys.Clock } {
+    let now = gob.core.Stamp { unix_ms: std.sys.Clock.wall().ns / 1_000_000 }
+    match (try gob.core.Stamp.parse(stamp)).ok() { .Some(then) => then.until(now), .None => 0 }
+}

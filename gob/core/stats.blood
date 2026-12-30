@@ -30,9 +30,28 @@ priv fn mean(total: u64, n: u64) -> u64 { if n == 0 { 0 } else { total / n } }
 pub fn Stats.success_avg_ms(s: Stats) -> u64 { mean(s.success_ms, s.successes) }
 pub fn Stats.failure_avg_ms(s: Stats) -> u64 { mean(s.failure_ms, s.failures) }
 
-/// Percentage of runs that succeeded, 0 to 100.
-pub fn Stats.success_rate(s: Stats) -> f64 {
-    if s.runs == 0 { 0.0 } else { s.successes.to_f64() / s.runs.to_f64() * 100.0 }
+/// A share from 0 to 100. Whole ones are written without a fraction, as `100`, which is what
+/// readers of gob's JSON have always been given.
+@derive(Copy, Eq, Show)
+pub struct Percent { pub value: f64 }
+
+impl std.Json for Percent {
+    fn to_json(p: Self, mut out: [u8], mut at: u64) {
+        let whole = p.value.to_u64()
+        if whole.to_f64() == p.value { std.Json.to_json(whole, mut out, mut at) } else { std.Json.to_json(p.value, mut out, mut at) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Percent fails { std.json.Bad } {
+        Percent { value: std.Json.from_json<f64>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Percent fails { std.json.Bad } {
+        Percent { value: std.Json.from_json_at<f64>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Percent fails { std.json.Bad } { Percent { value: 0.0 } }
+}
+
+/// How many of the runs succeeded.
+pub fn Stats.success_rate(s: Stats) -> Percent {
+    Percent { value: if s.runs == 0 { 0.0 } else { s.successes.to_f64() / s.runs.to_f64() * 100.0 } }
 }
 
 pub fn Stats.add(s: Stats, run: EndedRun) -> Stats {

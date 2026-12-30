@@ -1,0 +1,109 @@
+/// Completion scripts. Each asks `gob __complete` for candidates, one per line as
+/// `word<TAB>description`, with a last line `:0` when file names fit too and `:4` when they do not.
+namespace gob.cli
+
+priv const BASH: str = """
+# bash completion for gob
+_gob() {
+    local IFS=$$'\\n' line out
+    COMPREPLY=()
+    out=$$("$${COMP_WORDS[0]}" __complete "$${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null) || return
+    for line in $$out; do
+        case "$$line" in
+            :4) ;;
+            :0) compopt -o default 2>/dev/null; COMPREPLY+=($$(compgen -f -- "$${COMP_WORDS[COMP_CWORD]}")) ;;
+            *) COMPREPLY+=("$${line%%$$'\\t'*}") ;;
+        esac
+    done
+}
+complete -F _gob gob
+"""
+
+priv const ZSH: str = """
+#compdef gob
+_gob() {
+    local -a found
+    local line word files=0
+    for line in "$${(@f)$$($${words[1]} __complete "$${(@)words[2,CURRENT]}" 2>/dev/null)}"; do
+        case "$$line" in
+            :4) ;;
+            :0) files=1 ;;
+            *$$'\\t'*) word="$${line%%$$'\\t'*}"; found+=("$${word//:/\\:}:$${line#*$$'\\t'}") ;;
+            ?*) found+=("$${line//:/\\:}") ;;
+        esac
+    done
+    (( $${#found} )) && _describe -V 'gob' found
+    (( files )) && _files
+}
+if [ "$$funcstack[1]" = "_gob" ]; then _gob; else compdef _gob gob; fi
+"""
+
+priv const FISH: str = """
+# fish completion for gob
+function __gob_complete
+    set -l words (commandline -opc) (commandline -ct)
+    for line in ($$words[1] __complete $$words[2..-1] 2>/dev/null)
+        switch $$line
+            case ':0'
+                __fish_complete_path (commandline -ct)
+            case ':4'
+            case '*'
+                echo $$line
+        end
+    end
+end
+complete -c gob -f -k -a '(__gob_complete)'
+"""
+
+priv const POWERSHELL: str = """
+# PowerShell completion for gob
+Register-ArgumentCompleter -Native -CommandName gob -ScriptBlock {
+    param($$wordToComplete, $$commandAst, $$cursorPosition)
+    $$words = @($$commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { "$$_" })
+    if ($$wordToComplete -eq '') { $$words += '""' }
+    & gob __complete @words 2>$$null | Where-Object { $$_ -and -not $$_.StartsWith(':') } | ForEach-Object {
+        $$word, $$about = $$_ -split "`t", 2
+        if (-not $$about) { $$about = $$word }
+        [System.Management.Automation.CompletionResult]::new($$word, $$word, 'ParameterValue', $$about)
+    }
+}
+"""
+
+pub fn completion_script(shell: str) -> str {
+    match shell { "bash" => BASH, "fish" => FISH, "powershell" => POWERSHELL, _ => ZSH }
+}
+
+/// What a shell may offer.
+priv struct Offer { words: Vec<str> = [], files: bool = false }
+
+/// What could follow `words`, the last of which is still being typed. `jobs` lists the jobs of this
+/// directory and is asked only when IDs fit.
+priv fn offers(words: Vec<str>, jobs: () -> Vec<gob.core.JobView>) -> Offer {
+    let typed = if words.len() == 0 { "" } else { words[words.len() - 1].clone() }
+    let path = ""
+    let args: u64 = 0
+    for i in 0..words.len().saturating_sub(1) {
+        let longer = if path.is_empty() { words[i].clone() } else { "$path ${words[i]}" }
+        if args == 0 && find_spec(longer) is .Some(_) { path = longer } else if !words[i].starts_with("-") { args += 1 }
+    }
+    let out: Vec<str> = []
+    let spec = find_spec(path)
+    if spec is .Some(s) && s.takes_command { return Offer { files: true } }
+    if typed.starts_with("-") {
+        let flags: Vec<Flag> = match spec { .Some(s) => s.flags.clone(), .None => [Flag { name: "version", help: "version for gob" }] }
+        flags.push(Flag { name: "help", help: "help for ${if path.is_empty() { "gob" } else { path.clone() }}" })
+        for f in flags { if "--${f.name}".starts_with(typed) { out.push("--${f.name}\t${f.help}") } }
+        return Offer { words: out }
+    }
+    if args == 0 {
+        for s in children(if path == "help" { "" } else { path }) {
+            if last_word(s.path).starts_with(typed) { out.push("${last_word(s.path)}\t${s.short}") }
+        }
+        if spec is .Some(s) && s.completes_jobs {
+            for job in jobs() {
+                if job.id.starts_with(typed) { out.push("${job.id}\t${std.text.join(job.command, " ").replace("\n", " ")}") }
+            }
+        }
+    }
+    Offer { words: out }
+}

@@ -1,0 +1,458 @@
+/// What each command does.
+namespace gob.cli
+
+/// What commands touch.
+pub bundle World = { gob.daemon.World, gob.client.World }
+
+priv fn unreachable(e: gob.client.Error) -> Failure { Failure { why: "failed to connect to daemon: $e" } }
+priv fn refusal(e: gob.client.Error) -> Failure { Failure { why: "$e" } }
+
+priv fn connect() -> gob.client.Client needs { World } fails { Failure } {
+    gob.client.Client.connect(gob.paths.Paths.find()) catch { e => fail unreachable(e) }
+}
+
+/// Asks the daemon, putting `doing` before whatever it objects.
+priv fn ask(c: gob.client.Client, request: gob.core.Request, doing: str = "") -> gob.core.Data needs { World } fails { Failure } {
+    c.ask(request) catch { e => fail Failure { why: "$doing$e" } }
+}
+
+priv fn ask_job(c: gob.client.Client, request: gob.core.Request) -> gob.core.JobView needs { World } fails { Failure } {
+    c.ask_job(request) catch { e => fail refusal(e) }
+}
+
+priv fn list_jobs(c: gob.client.Client, workdir: str) -> Vec<gob.core.JobView> needs { World } fails { Failure } {
+    c.list(workdir) catch { e => fail Failure { why: "failed to list jobs: list failed: $e" } }
+}
+
+priv fn subscribe(c: gob.client.Client, workdir: str) -> gob.client.Events needs { World } fails { Failure } {
+    c.subscribe(workdir) catch { e => fail refusal(e) }
+}
+
+priv fn here() -> str needs { std.sys.Fs } fails { Failure } {
+    gob.paths.workdir() catch { e => fail Failure { why: "failed to get current directory: $e" } }
+}
+
+priv fn directory(all: bool) -> str needs { std.sys.Fs } fails { Failure } { if all { "" } else { here()? } }
+
+priv fn text_of(command: Vec<str>) -> str { std.text.join(command, " ") }
+
+/// Does what the user asked. Answers the exit status, which is the job's own when gob waited for one.
+pub fn execute(command: Command) -> u8 needs { World } fails { Failure } {
+    match command {
+        .Help { path } => print(help(path) catch { m => fail Failure { why: m.why } })?,
+        .Version => print("gob version ${gob.core.VERSION}\n")?,
+        .Overview => print("$OVERVIEW\n")?,
+        .Add { command, description } => add(command, description)?,
+        .Run { command, description } => return run(command, description)?,
+        .Await { id } => return await_job(id)?,
+        .Events { all } => events(all)?,
+        .List { all, workdir, json } => list(all, workdir, json)?,
+        .Logs { id, follow } => if follow { follow_logs(id)? } else { dump_logs(id)? },
+        .Ping => {
+            let _ = ask(connect()?, .Ping, "ping failed: ")?
+            print("pong\n")?
+        },
+        .Ports { id, all, json } => match id { .Some(job) => job_ports(job, json)?, .None => all_ports(all, json)? },
+        .Remove { id } => {
+            let gone = ask(connect()?, .Remove { job_id: id.clone() })?
+            print("Removed job $id (PID ${gone.pid ?? 0})\n")?
+        },
+        .Restart { id, follow } => {
+            let c = connect()?
+            let job = ask_job(c, .Restart { job_id: id.clone(), env: gob.client.environment() })?
+            print("Restarted job $id with new PID ${job.pid} running: ${text_of(job.command)}\n")?
+            if follow { follow_run(job)? }
+        },
+        .Runs { id, json } => runs(id, json)?,
+        .DeleteRun { id } => {
+            let _ = ask(connect()?, .RemoveRun { run_id: id.clone() })?
+            print("Deleted run $id\n")?
+        },
+        .Shutdown => shutdown()?,
+        .Signal { id, signal } => {
+            let number = signal_number(signal) ?? fail Failure { why: "invalid signal: $signal" }
+            let sent = ask(connect()?, .Signal { job_id: id.clone(), signal: number })?
+            print("Sent signal $signal to job $id (PID ${sent.pid ?? 0})\n")?
+        },
+        .Start { id, follow } => {
+            let c = connect()?
+            let job = ask_job(c, .Start { job_id: id.clone(), env: gob.client.environment() })?
+            print("Started job $id with PID ${job.pid} running: ${text_of(job.command)}\n")?
+            if follow { follow_run(job)? }
+        },
+        .Stats { id, json } => stats(id, json)?,
+        .Output { id, stream, follow } => show_output(id, stream, follow)?,
+        .Stop { id, force } => {
+            let stopped = ask(connect()?, .Stop { job_id: id.clone(), force })?
+            print("${if force { "Force stopped" } else { "Stopped" }} job $id (PID ${stopped.pid ?? 0})\n")?
+        },
+        .Tui => fail Failure { why: "the TUI is not here yet" },
+        .Daemon { foreground } => daemon(foreground)?,
+        .Completion { shell } => print("${completion_script(shell)}\n")?,
+        .Complete { words } => complete(words)?,
+    }
+    0
+}
+
+priv fn daemon(foreground: bool) needs { World } fails { Failure } {
+    let paths = gob.paths.Paths.find()
+    if foreground {
+        let _ = gob.daemon.serve(paths) catch { e => fail Failure { why: "$e" } }
+    } else {
+        gob.client.start_daemon(paths) catch { e => fail refusal(e) }
+    }
+}
+
+priv fn complete(words: Vec<str>) needs { World } fails { Failure } {
+    let offer = offers(words) { =>
+        // A shell shows nothing when there is nothing to show, whatever the reason.
+        list_jobs(connect() ?? return [], here() ?? "") ?? []
+    }
+    for w in offer.words { print("$w\n")? }
+    print(if offer.files { ":0\n" } else { ":4\n" })?
+}
+
+/// A signal by name, with or without SIG and in any case, or by number. Numbers differ between
+/// systems for the ones above 9.
+pub fn signal_number(name: str) -> Option<i32> {
+    if (try std.num.parse_i64(name)).ok() is .Some(n) { return if n >= 0 && n < 128 { .Some(n.to_i32()) } else { .None } }
+    let upper = std.text.ascii_upper_str(name)
+    let bare = if upper.starts_with("SIG") { upper[3..upper.len()].clone() } else { upper }
+    let linux = std.os.target() is .Linux
+    .Some(match bare {
+        "HUP" => 1, "INT" => 2, "QUIT" => 3, "TRAP" => 5, "ABRT" => 6, "KILL" => 9, "PIPE" => 13, "ALRM" => 14, "TERM" => 15,
+        "USR1" => if linux { 10 } else { 30 },
+        "USR2" => if linux { 12 } else { 31 },
+        "CHLD" => if linux { 17 } else { 20 },
+        "CONT" => if linux { 18 } else { 19 },
+        "STOP" => if linux { 19 } else { 17 },
+        _ => return .None,
+    })
+}
+
+/// Asks the daemon to run a command here, unless the project blocks it.
+priv fn submit(c: gob.client.Client, command: Vec<str>, description: str) -> (gob.core.JobView, bool) needs { World } fails { Failure } {
+    let workdir = here()?
+    let entries = gob.gobfile.read(workdir) ?? []
+    if gob.gobfile.blocked_entry(entries, command) is .Some(entry) {
+        fail Failure { why: "${gob.core.Refusal.Blocked { description: entry.description }}" }
+    }
+    let answer = ask(c, .Add {
+        command: command.clone(), workdir, description: description.clone(), blocked: false, env: gob.client.environment()
+    }, "failed to add job: add failed: ")?
+    let .Some(job) = answer.job else { fail Failure { why: "no job in response" } }
+    (job, answer.action == .Some("already_running"))
+}
+
+/// What earlier runs say about this one.
+priv fn history_text(job: gob.core.JobView) -> str {
+    if job.run_count == 0 { return "" }
+    let out = "  Previous runs: ${job.run_count} (${percent(job.success_rate.value)} success rate)\n"
+    if expected_text(job) is .Some(text) { out.push("  Expected duration if success: $text\n") }
+    if job.failure_count >= 3 {
+        out.push("  Expected duration if failure: ~${gob.core.duration_text(job.failure_avg_duration_ms)}\n")
+    }
+    out
+}
+
+priv fn next_steps(id: str) -> str {
+    "  gob await $id   # wait for completion with live output\n  gob stop $id    # stop the job\n"
+}
+
+priv fn patience_text(job: gob.core.JobView) -> str {
+    "  Stuck detection: timeout after ${gob.core.duration_text(patience_ms(job.expected_upper_duration_ms))}\n"
+}
+
+priv fn stuck_text(id: str) -> str {
+    let out = "\nJob $id possibly stuck (no output for 1m)\n  gob stdout $id   # check current output\n"
+    out.push("  gob await $id    # continue waiting with output\n  gob stop $id     # stop the job\n")
+    out
+}
+
+priv fn add(command: Vec<str>, description: str) needs { World } fails { Failure } {
+    let (job, already) = submit(connect()?, command, description)?
+    if already {
+        print("Job ${job.id} already running (since ${gob.core.duration_text(since_ms(job.started_at))} ago)\n")?
+    } else {
+        print("Added job ${job.id} running: ${text_of(command)}\n${history_text(job)}")?
+    }
+    print(next_steps(job.id))?
+}
+
+priv fn run(command: Vec<str>, description: str) -> u8 needs { World } fails { Failure } {
+    let c = connect()?
+    let (job, already) = submit(c, command, description)?
+    let id = job.id.clone()
+    let about = if job.description.is_empty() { "" } else { "  ${job.description}\n" }
+    if already {
+        print("Job $id already running (since ${gob.core.duration_text(since_ms(job.started_at))} ago), attaching...\n$about")?
+    } else {
+        print("Running job $id: ${text_of(command)}\n$about${history_text(job)}")?
+    }
+    print(patience_text(job))?
+    match watch(job, false)? {
+        .PossiblyStuck => { print(stuck_text(id))?; return 0 },
+        .LeftAlone => { print("\nJob $id continues running in background\n${next_steps(id)}")?; return 0 },
+        .Finished => {},
+    }
+    let done = settled(c, job)?
+    if done.exit_code != .Some(0) { print_logs(done, true)? }
+    print(summary(done))?
+    if done.exit_code == .Some(0) {
+        print("  gob stdout $id   # view stdout\n  gob stderr $id   # view stderr\n  gob logs $id     # view both\n")?
+    }
+    done.exit_code ?? 0
+}
+
+/// The job once the daemon has recorded the end of the run we watched.
+priv fn settled(c: gob.client.Client, run: gob.core.JobView) -> gob.core.JobView needs { World } fails { Failure } {
+    loop {
+        let job = ask_job(c, .GetJob { job_id: run.id.clone() })?
+        if !job.stop_error.is_empty() { fail Failure { why: "stop failed: ${job.stop_error}" } }
+        // Another run may already have begun; then this one is over too.
+        if job.status == "stopped" || job.started_at != run.started_at { return job }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn await_job(id: str) -> u8 needs { World } fails { Failure } {
+    let c = connect()?
+    let job = ask_job(c, .GetJob { job_id: id.clone() })?
+    let command = text_of(job.command)
+    if job.status == "stopping" {
+        print("Waiting for job $id to stop: $command\n")?
+        job = settled(c, job)?
+    }
+    if job.status == "running" {
+        print("Awaiting job $id: $command\n${patience_text(job)}")?
+        match watch(job, true)? {
+            .PossiblyStuck => { print(stuck_text(id))?; return 0 },
+            .LeftAlone => { print("\nJob $id continues running in background\n")?; return 0 },
+            .Finished => job = settled(c, job)?,
+        }
+    } else {
+        print("Job $id (stopped): $command\n\n")?
+        print_logs(job, true)?
+    }
+    print(summary(job))?
+    job.exit_code ?? 0
+}
+
+/// Follows a run that `start -f` or `restart -f` just began.
+priv fn follow_run(job: gob.core.JobView) needs { World } fails { Failure } {
+    print(patience_text(job))?
+    print(match watch(job, true)? {
+        .PossiblyStuck => stuck_text(job.id),
+        .Finished => "\nJob ${job.id} completed\n",
+        .LeftAlone => "\nJob ${job.id} continues running in background\n",
+    })?
+}
+
+priv fn summary(job: gob.core.JobView) -> str {
+    let out = "\nJob ${job.id} completed\n  Command:   ${text_of(job.command)}\n"
+    let began = (try gob.core.Stamp.parse(job.started_at)).ok()
+    let ended = (try gob.core.Stamp.parse(job.stopped_at)).ok()
+    if began is .Some(a) { if ended is .Some(b) { out.push("  Duration:  ${gob.core.duration_text(a.until(b))}\n") } }
+    out.push(match job.exit_code {
+        .Some(code) => "  Exit code: $code\n",
+        .None => "  Exit code: unknown (killed by signal)\n",
+    })
+    out
+}
+
+/// Both logs, each to its own stream. A log that is gone has nothing to show.
+priv fn print_logs(job: gob.core.JobView, colored: bool) needs { World } fails { Failure } {
+    if (try std.sys.Fs.read(job.stdout_path)).ok() is .Some(bytes) { print_bytes(bytes)? }
+    if (try std.sys.Fs.read(job.stderr_path)).ok() is .Some(bytes) && bytes.len() > 0 {
+        let out = std.bytes.Bytes.new()
+        if colored { out.push_str("\u{1b}[33m") }
+        out.push_bytes(bytes)
+        if colored { out.push_str("\u{1b}[0m") }
+        std.sys.Stdio.write_err_bytes(out.view_of()) catch { e => fail Failure { why: "failed to write output: $e" } }
+    }
+}
+
+priv fn dump_logs(id: Option<str>) needs { World } fails { Failure } {
+    let c = connect()?
+    match id {
+        .Some(job) => print_logs(ask_job(c, .GetJob { job_id: job.clone() })?, false)?,
+        .None => for job in list_jobs(c, here()?)? { print_logs(job, false)? },
+    }
+}
+
+priv fn need_file(path: str, name: str) needs { World } fails { Failure } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Failure { why: "$name log file not found: $path" } }
+}
+
+priv fn show_output(id: str, stream: Stream, follow: bool) needs { World } fails { Failure } {
+    let job = ask_job(connect()?, .GetJob { job_id: id.clone() })?
+    let (path, name): (str, str) = match stream { .Stdout => (job.stdout_path, "stdout"), .Stderr => (job.stderr_path, "stderr") }
+    need_file(path, name)?
+    if follow {
+        let f = Follower.new()
+        f.add(path, "")
+        follow_forever(mut f)?
+    } else {
+        print_bytes(std.sys.Fs.read(path) catch { e => fail Failure { why: "failed to read $name log: $e" } })?
+    }
+}
+
+priv fn follow_forever(mut f: Follower) needs { World } fails { Failure } {
+    while true {
+        print_bytes(f.read(false).view_of())?
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}
+
+priv fn gob_line(text: str) -> str { "\u{1b}[36m[gob]\u{1b}[0m $text\n" }
+
+priv fn follow_logs(id: Option<str>) needs { World } fails { Failure } {
+    let c = connect()?
+    let f = Follower.new()
+    if id is .Some(job_id) {
+        let job = ask_job(c, .GetJob { job_id: job_id.clone() })?
+        need_file(job.stdout_path, "stdout")?
+        need_file(job.stderr_path, "stderr")?
+        f.add_job(job)
+        follow_forever(mut f)?
+        return
+    }
+    // Subscribed before listing, so a job that starts in between is not missed.
+    let events = subscribe(c, here()?)?
+    defer events.close()
+    events.stop_waiting() catch { e => fail refusal(e) }
+    let jobs = list_jobs(c, here()?)?
+    let running: Map<str, gob.core.JobView> = Map.new()
+    for job in jobs {
+        f.add_job(job)
+        if job.status != "stopped" { running.insert(job.id.clone(), job.clone()) }
+    }
+    if jobs.len() == 0 { print(gob_line("waiting for jobs..."))? }
+    while true {
+        loop {
+            let news = events.next() catch { e => {
+                print(gob_line("event subscription error: $e"))?
+                return
+            } }
+            let .Some(event) = news else { break }
+            announce(event, mut running, mut f)?
+        }
+        print_bytes(f.read(false).view_of())?
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}
+
+/// Tells of jobs that come and go while logs are followed.
+priv fn announce(event: gob.core.Event, mut running: Map<str, gob.core.JobView>, mut f: Follower) needs { World } fails { Failure } {
+    let job = event.job
+    let what = "${text_of(job.command)} (pid:${job.pid} id:${job.id})"
+    match event.kind {
+        .JobAdded | .JobStarted => if job.status == "running" && !running.contains(job.id) {
+            f.add_job(job)
+            running.insert(job.id.clone(), job.clone())
+            print(gob_line("process started: $what"))?
+        },
+        .JobStopped => if running.remove(job.id) is .Some(_) {
+            // What it said last comes before the news that it is gone.
+            print_bytes(f.read(false).view_of())?
+            print(gob_line("process stopped: $what${match job.exit_code { .Some(code) => " exit: $code", .None => "" }}"))?
+            if running.len() == 0 { print(gob_line("all processes stopped"))? }
+        },
+        _ => {},
+    }
+}
+
+priv fn events(all: bool) needs { World } fails { Failure } {
+    let c = connect()?
+    let stream = subscribe(c, directory(all)?)?
+    defer stream.close()
+    while true {
+        let news = stream.next() catch { e => fail Failure { why: "subscription error: $e" } }
+        if news is .Some(event) { print("${std.json.encode(event)}\n")? }
+    }
+}
+
+priv fn list(all: bool, workdir: bool, json: bool) needs { World } fails { Failure } {
+    let jobs = list_jobs(connect()?, directory(all)?)?
+    if json { return print_json(std.json.encode(jobs))? }
+    if jobs.len() == 0 { return print("No jobs found\n")? }
+    for job in jobs {
+        let status = if job.status == "running" {
+            running_text(job, since_ms(job.started_at))
+        } else {
+            match job.exit_code { .Some(code) => "${job.status} ($code)", .None => job.status.clone() }
+        }
+        let pid = if job.pid == 0 { "-" } else { "${job.pid}" }
+        let place = if workdir { " (${job.workdir})" } else { "" }
+        print("${job.id}: [$pid] $status$place: ${text_of(job.command)}\n")?
+        if !job.description.is_empty() { print("         ${job.description}\n")? }
+    }
+}
+
+priv fn port_line(p: gob.core.Port) -> str {
+    "${cell("${p.port}", 6)} ${cell(p.protocol, 6)} ${cell(p.address, 12)} ${p.pid}\n"
+}
+
+priv fn job_ports(id: str, json: bool) needs { World } fails { Failure } {
+    let raw = ask(connect()?, .JobPorts { job_id: id.clone() })?.ports
+    let found = std.json.decode<gob.core.JobPorts>(raw) catch { bad => fail Failure { why: "$bad" } }
+    if found.status == "stopped" { return print("Job $id is not running\n")? }
+    if json { return print_json(raw)? }
+    if found.ports.len() == 0 { return print("No listening ports for job $id\n")? }
+    print("PORT   PROTO  ADDRESS      PID\n")?
+    for p in found.ports { print(port_line(p))? }
+}
+
+priv fn all_ports(all: bool, json: bool) needs { World } fails { Failure } {
+    let raw = (ask(connect()?, .AllPorts { workdir: directory(all)? }, "failed to get ports: ")?).ports
+    if json { return print_json(raw)? }
+    let found = std.json.decode<Vec<gob.core.JobPorts>>(raw) catch { bad => fail Failure { why: "$bad" } }
+    let lines = ""
+    for job in found { for p in job.ports { lines.push("${cell(job.job_id, 6)} ${port_line(p)}") } }
+    print(if lines.is_empty() { "No listening ports\n" } else { "JOB    PORT   PROTO  ADDRESS      PID\n$lines" })?
+}
+
+priv fn runs(id: str, json: bool) needs { World } fails { Failure } {
+    let found = (ask(connect()?, .Runs { job_id: id.clone() })?).runs ?? []
+    if json { return print_json(std.json.encode(found))? }
+    if found.len() == 0 { return print("No runs found\n")? }
+    for r in found {
+        let (duration, status): (str, str) = match r.status {
+            "running" => ("running", "◉"),
+            "stopping" => ("stopping", "…"),
+            _ => (gob.core.duration_text(r.duration_ms), match r.exit_code {
+                .Some(code) => if code == 0 { "✓ (0)" } else { "✗ ($code)" },
+                .None => "✗ (killed)",
+            }),
+        }
+        print("${r.id}  ${cell(gob.core.ago_text(since_ms(r.started_at)), 12)}  ${cell(duration, 10)}  $status\n")?
+    }
+}
+
+priv fn stats(id: str, json: bool) needs { World } fails { Failure } {
+    let job = ask_job(connect()?, .Stats { job_id: id.clone() })?
+    if json { return print_json(std.json.encode(job))? }
+    print("Job: $id (${text_of(job.command)})\n")?
+    if job.run_count == 0 { return print("No completed runs yet\n")? }
+    print("Total runs: ${job.run_count}\nSuccess rate: ${percent(job.success_rate.value)} (${job.success_count}/${job.run_count})\n")?
+    if job.success_count > 0 { print("Avg success duration: ${gob.core.duration_text(job.avg_duration_ms)}\n")? }
+    if job.failure_count > 0 { print("Avg failure duration: ${gob.core.duration_text(job.failure_avg_duration_ms)}\n")? }
+    print("Fastest: ${gob.core.duration_text(job.min_duration_ms)}\nSlowest: ${gob.core.duration_text(job.max_duration_ms)}\n")?
+}
+
+priv fn shutdown() needs { World } fails { Failure } {
+    // Any version: this is how a daemon from another release is replaced.
+    let paths = gob.paths.Paths.find()
+    let c = gob.client.Client.connect_any_version(paths) catch { e => fail unreachable(e) }
+    let pid = std.sys.Fs.read_text(paths.pid_file()) ?? ""
+    let stopped = ask(c, .StopAll, "failed to stop jobs: stop_all failed: ")?
+    print("Stopped ${stopped.stopped ?? 0} running job(s)\n")?
+    let _ = ask(c, .Shutdown, "failed to shutdown daemon: shutdown failed: ")?
+    // Wait until it is gone, so the next command starts a new one instead of talking to this one.
+    for _ in 0..500 {
+        // Another client may start the next daemon right away, so look for this one.
+        if (std.sys.Fs.read_text(paths.pid_file()) ?? "") != pid { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    print("Daemon shut down\n")?
+}

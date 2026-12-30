@@ -1,0 +1,51 @@
+namespace gob.cli
+
+priv const OVERVIEW: str = """
+gob - Process Manager for AI agents (and humans)
+
+RUNNING COMMANDS
+  gob run <command>       Run command and wait for completion
+  gob add <command>       Start a background job
+
+WAITING
+  gob await <job_id>      Wait for completion, stream output
+
+PROCESS CONTROL
+  gob start <job_id>      Start a stopped job
+  gob stop <job_id>       Stop a job (--force for SIGKILL)
+  gob restart <job_id>    Restart a job (stop + start)
+  gob signal <job_id> <sig>  Send signal to job
+
+OUTPUT
+  gob logs                Follow stdout+stderr for all jobs
+  gob stdout <job_id>     View stdout (--follow for real-time)
+  gob stderr <job_id>     View stderr (--follow for real-time)
+
+CLEANUP
+  gob remove <job_id>     Remove a stopped job
+  gob shutdown            Stop all running jobs, shutdown daemon
+
+INTERACTIVE
+  gob tui                 Launch interactive TUI
+  gob list                List jobs with IDs and status
+
+Job IDs are 3 characters (e.g. abc, x7f).
+Use 'gob <command> --help' for details.
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gob.procs.Machine } {
+        std.sys.Process.ignore_sigpipe()
+        try { execute(parse(std.os.args())?)? } catch {
+            Misuse { why, hint } => {
+                std.sys.Stdio.eprintln("Error: $why")
+                if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
+                1
+            },
+            Failure { why } => {
+                if !why.is_empty() { std.sys.Stdio.eprintln("Error: $why") }
+                1
+            },
+        }
+    }
+}

@@ -58,7 +58,8 @@ priv fn take_turn(paths: gob.paths.Paths) -> Option<std.os.Fd> needs { std.sys.F
             std.sys.Fs.close_quiet(move lock)
             fail Trouble { why: "another daemon holds ${paths.lock_file()} but does not answer" }
         }
-        std.sys.Clock.sleep(std.time.millis(20))
+        // Often enough to see a daemon that lives only for a moment; missing it would start another.
+        std.sys.Clock.sleep(std.time.millis(2))
     }
 }
 
@@ -398,23 +399,24 @@ priv fn scan(pid: u32) -> Vec<gob.core.Port> needs { gob.procs.Procs } fails { s
     ]
 }
 
-/// Reads requests, sends answers, and drops connections that are done or broken.
+/// Reads requests, then sends answers. A request may cause events for connections anywhere in the
+/// list, so sending starts only once every request has been dealt with.
 pub fn Daemon.tend_conns(mut d: Daemon) needs { World } {
     let i: u64 = 0
-    while i < d.conns.len() {
-        if d.tend_conn(i) { i += 1 } else {
-            if d.conns.try_remove(i) is .Some(c) {
-                let _ = try std.sys.Poll.deregister_fd(mut d.poller, c.fd.borrow())
-                c.close()
-            }
-        }
+    while i < d.conns.len() { if d.listen_to(i) { i += 1 } else { d.hang_up(i) } }
+    i = 0
+    while i < d.conns.len() { if d.speak_to(i) { i += 1 } else { d.hang_up(i) } }
+}
+
+pub fn Daemon.hang_up(mut d: Daemon, i: u64) needs { World } {
+    if d.conns.try_remove(i) is .Some(c) {
+        let _ = try std.sys.Poll.deregister_fd(mut d.poller, c.fd.borrow())
+        c.close()
     }
 }
 
-/// Moves one connection along. Answers false when it is over.
-pub fn Daemon.tend_conn(mut d: Daemon, i: u64) -> bool needs { World } {
-    let was_blocked = d.conns[i].blocked
-    let was_deaf = d.conns[i].deaf
+/// Deals with what connection `i` sent or waits for. Answers false when it is over.
+pub fn Daemon.listen_to(mut d: Daemon, i: u64) -> bool needs { World } {
     if !d.conns[i].receive() { return false }
     match d.conns[i].purpose {
         .Asking => {
@@ -427,13 +429,19 @@ pub fn Daemon.tend_conn(mut d: Daemon, i: u64) -> bool needs { World } {
         },
         .Leaving => {},
     }
+    true
+}
+
+/// Sends what connection `i` is owed. Answers false when it is over.
+pub fn Daemon.speak_to(mut d: Daemon, i: u64) -> bool needs { World } {
     if !d.conns[i].send() { return false }
     if d.conns[i].purpose is .Leaving && d.conns[i].backlog() == 0 { return false }
-    if d.conns[i].blocked != was_blocked || d.conns[i].deaf != was_deaf {
-        // A closed peer stays readable for ever, so stop asking once it has nothing more to say.
-        let interest = std.sys.Interest.empty()
-        if !d.conns[i].deaf { interest = interest.with(.Readable) }
-        if d.conns[i].blocked { interest = interest.with(.Writable) }
+    // A closed peer stays readable for ever, so stop asking once it has nothing more to say.
+    let interest = std.sys.Interest.empty()
+    if !d.conns[i].deaf { interest = interest.with(.Readable) }
+    if d.conns[i].blocked { interest = interest.with(.Writable) }
+    if interest != d.conns[i].interest {
+        d.conns[i].interest = interest
         let token = std.sys.Token { raw: d.conns[i].token }
         let _ = try std.sys.Poll.modify_fd(mut d.poller, d.conns[i].fd.borrow(), token, interest)
     }
