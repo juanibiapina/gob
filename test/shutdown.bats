@@ -70,7 +70,6 @@ load 'test_helper'
   assert_output --partial "Daemon shut down"
 
   # Verify daemon is no longer running
-  sleep 0.5
   run ps -p "$daemon_pid"
   assert_failure
 }

@@ -7,7 +7,7 @@ create_gobfile() {
   mkdir -p .config
   cat > .config/gobfile.toml <<EOF
 [[job]]
-command = "sleep 300"
+command = "sleep 300.125"
 description = "This job is blocked for testing"
 blocked = true
 
@@ -23,7 +23,7 @@ EOF
   create_gobfile
 
   # Try to add the blocked command - should fail (CLI checks gobfile directly)
-  run "$JOB_CLI" add sleep 300
+  run "$JOB_CLI" add sleep 300.125
   assert_failure
   assert_output --partial "job is blocked"
   assert_output --partial "This job is blocked for testing"
@@ -34,7 +34,7 @@ EOF
   create_gobfile
 
   # Try to run the blocked command - should fail (CLI checks gobfile directly)
-  run "$JOB_CLI" run sleep 300
+  run "$JOB_CLI" run sleep 300.125
   assert_failure
   assert_output --partial "job is blocked"
   assert_output --partial "This job is blocked for testing"
@@ -55,7 +55,7 @@ EOF
   create_gobfile
 
   # Try to add the blocked command
-  run "$JOB_CLI" add sleep 300
+  run "$JOB_CLI" add sleep 300.125
   assert_failure
 
   # Error message should include the description
@@ -67,12 +67,12 @@ EOF
   mkdir -p .config
   cat > .config/gobfile.toml <<EOF
 [[job]]
-command = "sleep 300"
+command = "sleep 300.125"
 blocked = true
 EOF
 
   # Try to add the blocked command
-  run "$JOB_CLI" add sleep 300
+  run "$JOB_CLI" add sleep 300.125
   assert_failure
   assert_output --partial "job is blocked"
 }
@@ -82,20 +82,20 @@ EOF
   create_gobfile
 
   # Verify it's blocked
-  run "$JOB_CLI" add sleep 300
+  run "$JOB_CLI" add sleep 300.125
   assert_failure
   assert_output --partial "job is blocked"
 
   # Update gobfile to unblock the job
   cat > .config/gobfile.toml <<EOF
 [[job]]
-command = "sleep 300"
+command = "sleep 300.125"
 description = "This job is now unblocked"
 blocked = false
 EOF
 
   # CLI checks gobfile directly, so unblocking should work immediately
-  run "$JOB_CLI" add sleep 300
+  run "$JOB_CLI" add sleep 300.125
   assert_success
   assert_output --partial "Added job"
 }
@@ -111,7 +111,7 @@ EOF
 }
 
 @test "blocked check matches exact command" {
-  # Create gobfile with blocked job for "sleep 300"
+  # Create gobfile with blocked job for "sleep 300.125"
   create_gobfile
 
   # Different arguments should not be blocked
@@ -125,7 +125,7 @@ EOF
   mkdir -p .config
   cat > .config/gobfile.toml <<EOF
 [[job]]
-command = "sleep 300"
+command = "sleep 300.125"
 description = "Blocked autostart job"
 autostart = true
 blocked = true
@@ -137,11 +137,11 @@ EOF
   assert_success
 
   # Verify job is blocked via CLI
-  run "$JOB_CLI" add sleep 300
+  run "$JOB_CLI" add sleep 300.125
   assert_failure
   assert_output --partial "job is blocked"
 
   # No sleep process should be running
-  run pgrep -f "sleep 300"
+  run pgrep -f "sleep 300[.]125"
   assert_failure
 }

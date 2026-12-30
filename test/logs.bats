@@ -102,7 +102,7 @@ load 'test_helper'
   "$JOB_CLI" logs -f > "$BATS_TEST_TMPDIR/logs_output.txt" 2>&1 &
   logs_pid=$!
 
-  sleep 0.3
+  wait_for_subscriber
 
   run "$JOB_CLI" add echo "Dynamic job output"
   assert_success
@@ -111,7 +111,7 @@ load 'test_helper'
 
   wait_for_log_content "$XDG_STATE_HOME/gob/logs/${job_id}-1.stdout.log" "Dynamic job output"
 
-  sleep 0.5
+  wait_for_log_content "$BATS_TEST_TMPDIR/logs_output.txt" "process stopped"
 
   kill $logs_pid 2>/dev/null || true
   wait $logs_pid 2>/dev/null || true

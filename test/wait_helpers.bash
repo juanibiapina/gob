@@ -40,6 +40,11 @@ wait_for_log_content() {
     return 0
 }
 
+# Wait until the daemon has a subscriber, so that no event is missed
+wait_for_subscriber() {
+    wait_for_log_content "$XDG_RUNTIME_DIR/gob/daemon.log" "subscriber added"
+}
+
 # Wait for a job to reach a specific state
 # Usage: wait_for_job_state <job_id> <state> [timeout_seconds]
 wait_for_job_state() {
