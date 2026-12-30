@@ -11,9 +11,9 @@ and avoid version conflicts where old clients restart the daemon to an old versi
 2. Old daemons return `"unknown request type: version"` → treated as version mismatch
 3. New daemons return `{"version": "x.y.z"}`
 4. If versions match → continue
-5. If versions differ → return `ErrVersionMismatch` error
+5. If versions differ → return a version mismatch error
 
-Exception: `shutdown` command skips version check entirely (uses `ConnectSkipVersionCheck()`).
+Exception: `shutdown` command skips version check entirely (uses `Client.connect_any_version`).
 
 ## Behavior on Version Mismatch
 
@@ -32,11 +32,9 @@ run `gob shutdown` and then start fresh with the new version.
 
 ## Key Files
 
-- `internal/daemon/protocol.go` - `RequestTypeVersion` constant
-- `internal/daemon/daemon.go` - `handleVersion()` returns the daemon version
-- `internal/daemon/client.go` - `CheckDaemonVersion()`, `ErrVersionMismatch` type
-- `internal/tui/tui.go` - handles `ErrVersionMismatch` by quitting
-- `cmd/shutdown.go` - uses `ConnectSkipVersionCheck()` to bypass
+- `gob/core/version.blood` - the version, set by `scripts/set-version` when a release is built
+- `gob/client/client.blood` - `Client.connect` compares versions, `Client.connect_any_version` does not
+- `gob/tui/show.blood` - quits on a mismatch
 
 ## Adding New Protocol Features
 

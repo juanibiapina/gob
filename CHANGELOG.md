@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Show help with `gob add --help` and `gob run --help`.
+
+### Changed
+
+- Rewrite gob in [Blood](https://github.com/anomalyco/blood). Jobs, history and gobfiles carry over. Run `gob shutdown` once after upgrading.
+- Require macOS 15 or later on Macs.
+- Look up programs in the `PATH` of whoever adds the job instead of the daemon's.
+- Stop jobs faster.
+- `gob shutdown` returns once the daemon is gone.
+- Show `tcp6` as the protocol of IPv6 ports.
+- Show new output sooner in the TUI. For logs over 8 MB it shows the end; `gob stdout` has all of it.
+
+### Removed
+
+- Remove installation with `go install`.
+
+### Fixed
+
+- Fix processes started by a job while it was stopping being left behind.
+- Fix jobs ignoring interrupt signals when the daemon was started from a background shell.
+- Fix followed logs missing a last line without a line end.
+- Fix the TUI showing a run as running after it ended, listing a job twice and showing blocked jobs.
+- Fix durations being rounded to whole seconds after the daemon restarts.
+
 ## [3.10.1] - 2026-12-30
 
 ### Fixed

@@ -8,7 +8,7 @@ This project uses a `Makefile` to manage build scripts.
 You will need `make` installed to run these scripts.
 See [Makefile](Makefile) for a list of possible commands and what they do.
 
-You will need to have a `go` installation - ideally compatible with the project's current go version (see [go.mod](go.mod)).
+You will need [Blood](https://github.com/anomalyco/blood) and Clang 16 or later. [workspace.blood](workspace.blood) pins the version of Blood; `scripts/install-blood` downloads that version to `~/.local/blood`, which you then add to your `PATH`.
 
 ### macOS
 
@@ -47,6 +47,8 @@ You can test the binary locally by running it directly:
 
 - BATS (included as git submodule)
 - `jq` (JSON processor)
+- `python3`
+- GNU `parallel`, optional, to run the end-to-end tests side by side
 
 ### Running Tests
 
@@ -55,7 +57,7 @@ You can test the binary locally by running it directly:
 make test
 ```
 
-Tests are located in `test/*.bats` and verify end-to-end functionality of the CLI.
+Tests in `gob/**/*_tests.blood` check the parts, many of them against random input. Tests in `test/*.bats` check the built binary end to end.
 
 ## Making Changes
 

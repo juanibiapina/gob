@@ -34,7 +34,7 @@ All commands (`add`, `list`, `stop`, etc.) are clients that:
 
 ## File Locations
 
-Files are stored in two locations based on their persistence requirements. Path resolution uses the [adrg/xdg](https://github.com/adrg/xdg) library—see [`internal/daemon/paths.go`](../internal/daemon/paths.go) for implementation.
+Files are stored in two locations based on their persistence requirements. See [`gob/paths/paths.blood`](../gob/paths/paths.blood) for each system's defaults.
 
 ### Runtime Files (`$XDG_RUNTIME_DIR/gob/`)
 
@@ -44,6 +44,9 @@ Ephemeral files that don't need to survive reboots:
 |------|------|
 | Unix socket | `daemon.sock` |
 | PID file | `daemon.pid` |
+| Lock, held while a daemon lives | `daemon.lock` |
+| Daemon log | `daemon.log` |
+| Startup errors | `daemon.stderr` |
 
 ### State Files (`$XDG_STATE_HOME/gob/`)
 
@@ -52,13 +55,12 @@ Persistent files that survive reboots:
 | File | Path |
 |------|------|
 | SQLite database | `state.db` |
-| Daemon log | `daemon.log` |
 | Job stdout | `logs/{job_id}-{run_seq}.stdout.log` |
 | Job stderr | `logs/{job_id}-{run_seq}.stderr.log` |
 
 ## Communication Protocol
 
-See [`internal/daemon/protocol.go`](../internal/daemon/protocol.go) for the full protocol specification, including request types, response formats, and event types.
+Each message is one line of JSON. See [`gob/core/protocol.blood`](../gob/core/protocol.blood) for requests and responses, and [`gob/core/registry.blood`](../gob/core/registry.blood) for events.
 
 ## Multiple Clients
 
@@ -68,18 +70,18 @@ The daemon handles multiple simultaneous clients:
 - **Multiple TUIs**: All stay in sync via event broadcasts
 - **Event-driven updates**: No polling required for job state changes
 
-List and get requests read a published copy of job state. Run history and process discovery do not run in the list request path. Port polling and explicit `ports` refresh scan outside the state lock, then apply results only if the same run is still current. Each subscriber has a bounded event queue; a subscriber that falls behind is disconnected. The TUI reconnects and reloads a fresh snapshot.
+The daemon is one loop on one thread: it waits for requests, exiting children and timers, and deals with them one at a time. Nothing in it blocks; a request that must wait, such as `stop`, is answered once its run has ended. Each subscriber has a bounded backlog; a subscriber that falls behind is disconnected. The TUI reconnects and reloads a fresh snapshot.
 
 ## Process Management
 
 Jobs run in their own process groups (`setpgid`), allowing signals to be sent to the entire tree. When stopping a job:
 
 1. The daemon accepts the request, marks the run `stopping`, and emits an event. The TUI receives a prompt acknowledgment and shows `stopping`.
-2. Gob snapshots the root and its current descendants, then sends SIGTERM to the process group. `--force` uses SIGKILL; a second `--force` request escalates an ongoing graceful stop.
-3. Gob waits up to 10 seconds for the captured PIDs to exit, then sends SIGKILL to survivors. The direct child is reaped before gob reports `stopped`.
-4. If verification fails, the job remains `stopping`, exposes `stop_error` in job responses, and emits a failure event. Another stop request can retry. The CLI `gob stop` waits for verified completion or an error.
+2. Gob finds the root's descendants and everyone in its process group, then sends SIGTERM to the process group. `--force` uses SIGKILL; a second `--force` request escalates an ongoing graceful stop.
+3. Gob waits up to 10 seconds for all of them to exit, then looks again and sends SIGKILL to survivors. Processes that appear only while the job is stopping, and outlive it, get 2 seconds. The direct child is reaped before gob reports `stopped`.
+4. If verification fails, the job remains `stopping`, exposes `stop_error` in job responses, and emits a failure event. Another stop request can retry, and the job becomes `stopped` by itself if the survivors end later. The CLI `gob stop` waits for verified completion or an error.
 
-Stop, restart, shutdown, and crash recovery share this termination path. Once gob has reaped the direct child, it stops signaling the process group, because the operating system may reuse that ID; it keeps signaling the descendants it captured, after checking each one's start time. List queries read a published state snapshot, so waiting for a process does not block them. A tree snapshot covers descendants known at the time of inspection. It cannot guarantee cleanup of a child that detaches or starts after the snapshot. Gob does not claim containment of arbitrary escaped processes.
+Stop, restart, shutdown, and crash recovery share this termination path. Once gob has reaped the direct child, it stops signaling the process group, because the operating system may reuse that ID; it keeps signaling the descendants it captured, after checking each one's start time. Process groups led by a known member count as part of the job, so a child whose parent died before gob saw them together is still found. A process that leaves both its parent and its group before gob looks is not. Gob does not claim containment of arbitrary escaped processes.
 
 ## Job Output
 
@@ -114,7 +116,7 @@ When a client command runs:
 
 1. Client attempts to connect to socket
 2. If connection fails, client starts `gob daemon` command
-3. `gob daemon` uses [go-daemon](https://github.com/sevlyar/go-daemon) to properly daemonize (PPID becomes 1)
+3. The daemon runs in a session of its own and takes the lock; if another daemon holds it and serves, it leaves
 4. Daemon opens database and runs migrations
 5. Daemon performs crash recovery if previous shutdown was unclean
 6. Daemon loads jobs and runs from database
@@ -152,7 +154,7 @@ The SQLite database (`state.db`) contains three tables:
 - **jobs**: Job definitions (ID, command, workdir, statistics)
 - **runs**: Run history (ID, job reference, PID, status, exit code, timestamps)
 
-Schema migrations are managed by [goose](https://github.com/pressly/goose) with embedded SQL files. See [`internal/daemon/migrations/`](../internal/daemon/migrations/) for migration files.
+See [`gob/store/migrations.blood`](../gob/store/migrations.blood) for the schema and its migrations.
 
 ## Limitations
 

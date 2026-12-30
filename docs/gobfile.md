@@ -47,7 +47,8 @@ blocked = true  # Cannot be started, CLI shows description when attempted
    - If a job with the same command exists and is running: update description if different
    - If `autostart = true`: create and start the job (or restart if stopped)
    - If `autostart = false` (the default): create but don't start (shows as stopped)
-3. Jobs are started asynchronously (TUI doesn't wait for them)
+
+A gobfile that cannot be read is reported in the status bar.
 
 ### When TUI Exits
 
@@ -202,7 +203,7 @@ echo ".config/gobfile.toml" >> .gitignore
 1. Check `autostart = true` is set - jobs default to `autostart = false` (not auto-started)
 2. Check the file location: must be `.config/gobfile.toml` (not project root)
 3. Verify TOML syntax: use a TOML validator
-4. Check daemon logs: `$XDG_STATE_HOME/gob/daemon.log`
+4. Check daemon logs: `$XDG_RUNTIME_DIR/gob/daemon.log`
 
 ### Jobs restarting unexpectedly
 

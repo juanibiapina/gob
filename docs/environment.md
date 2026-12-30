@@ -10,7 +10,7 @@ When a job runs, it executes with a specific set of environment variables. `gob`
 
 ### Environment Capture
 
-Every time a job runs, the client captures its current environment (`os.Environ()`) and sends it to the daemon:
+Every time a job runs, the client captures its current environment and sends it to the daemon:
 
 | Command | Environment Used |
 |---------|------------------|
@@ -49,17 +49,12 @@ gob restart <job_id>
 
 ## Common Environment Variables
 
-Standard environment variables like `PATH`, `HOME`, `USER`, etc., are included automatically since they're part of the client's environment.
+Standard environment variables like `PATH`, `HOME`, `USER`, etc., are included automatically since they're part of the client's environment. The program itself is looked up in the client's `PATH` too.
 
 ## TUI Behavior
 
 The TUI captures the environment when it starts. Operations initiated from the TUI (add, restart) use the environment that was captured at TUI startup, not the current shell environment.
 
-## Implementation Details
+## Implementation
 
-1. **Client side**: Calls `os.Environ()` and includes the result in the request payload
-2. **Protocol**: Environment is sent as a JSON array of strings (`["KEY=value", ...]`)
-3. **Daemon side**: Extracts environment from request and passes to job manager
-4. **Executor**: Sets `cmd.Env` to the provided environment (overrides Go's default of inheriting parent environment)
-
-See [`internal/daemon/executor.go`](../internal/daemon/executor.go) for the process execution implementation.
+The client sends its environment as a JSON array of strings (`["KEY=value", ...]`), and the daemon starts the process with exactly those. See [`gob/daemon/spawn.blood`](../gob/daemon/spawn.blood).
