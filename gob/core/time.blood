@@ -1,0 +1,85 @@
+namespace gob.core
+
+/// A wall-clock instant with the zone offset it was recorded under, so a time read back from the
+/// database prints the way it was written.
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    pub unix_ms: i64
+    pub offset_s: i64 = 0
+}
+
+/// Whole milliseconds between two stamps; a clock that jumped back reads as zero.
+pub fn Stamp.until(from: Stamp, to: Stamp) -> u64 {
+    if to.unix_ms <= from.unix_ms { 0 } else { (to.unix_ms - from.unix_ms).to_u64() }
+}
+
+pub fn Stamp.is_before(a: Stamp, b: Stamp) -> bool { a.unix_ms < b.unix_ms }
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// RFC 3339 with milliseconds: `2026-01-02T15:04:05.678+01:00`, or `Z` at offset zero.
+pub fn Stamp.text(s: Stamp) -> str {
+    let civil = std.time.at_offset(std.time.Timestamp { ns: s.unix_ms * 1_000_000 }, s.offset_s)
+    let out = std.time.format_date(civil.date)
+    out.push("T")
+    push_padded(mut out, civil.time.hour.to_u64(), 2)
+    out.push(":")
+    push_padded(mut out, civil.time.minute.to_u64(), 2)
+    out.push(":")
+    push_padded(mut out, civil.time.second.to_u64(), 2)
+    out.push(".")
+    push_padded(mut out, civil.time.nano.to_u64() / 1_000_000, 3)
+    if s.offset_s == 0 {
+        out.push("Z")
+    } else {
+        let minutes = (if s.offset_s < 0 { -s.offset_s } else { s.offset_s }).to_u64() / 60
+        out.push(if s.offset_s < 0 { "-" } else { "+" })
+        push_padded(mut out, minutes / 60, 2)
+        out.push(":")
+        push_padded(mut out, minutes % 60, 2)
+    }
+    out
+}
+
+/// Reads RFC 3339, with or without a fraction.
+pub fn Stamp.parse(text: str) -> Stamp fails { std.Malformed } {
+    let at = std.time.parse_rfc3339(text)?
+    let n = text.len()
+    let offset_s: i64 = if text.ends_with("Z") || text.ends_with("z") {
+        0
+    } else {
+        let hours = std.num.parse_i64(text[n - 5..n - 3]) catch { _ => fail std.Malformed { at: n } }
+        let minutes = std.num.parse_i64(text[n - 2..n]) catch { _ => fail std.Malformed { at: n } }
+        let span = hours * 3600 + minutes * 60
+        if text.byte(n - 6) == '-' { -span } else { span }
+    }
+    Stamp { unix_ms: at.ns / 1_000_000, offset_s }
+}
+
+/// A duration for people: `250ms`, `4.2s`, `3m20s`, `2h5m`.
+pub fn duration_text(ms: u64) -> str {
+    if ms < 1_000 { return "${ms}ms" }
+    if ms < 60_000 {
+        let tenths = (ms + 50) / 100
+        return "${tenths / 10}.${tenths % 10}s"
+    }
+    if ms < 3_600_000 { return "${ms / 60_000}m${ms / 1_000 % 60}s" }
+    "${ms / 3_600_000}h${ms / 60_000 % 60}m"
+}
+
+/// How long ago something happened, in its largest whole unit.
+pub fn ago_text(ms: u64) -> str {
+    let minutes = ms / 60_000
+    if minutes < 1 { return "just now" }
+    if minutes < 60 { return counted_ago(minutes, "min") }
+    if minutes < 24 * 60 { return counted_ago(minutes / 60, "hour") }
+    counted_ago(minutes / (24 * 60), "day")
+}
+
+priv fn counted_ago(n: u64, unit: str) -> str {
+    if n == 1 { "1 $unit ago" } else { "$n ${unit}s ago" }
+}

@@ -1,0 +1,5 @@
+/// gob: a process manager shared by people and their coding agents.
+Workspace {
+    members: ["gob/**"]
+    toolchain: "0.0.28"
+}

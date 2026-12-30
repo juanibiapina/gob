@@ -1,0 +1,6 @@
+/// What a job is and what may happen to it. Pure: no clock, no files, no processes.
+Package {
+    name: "gob.core"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

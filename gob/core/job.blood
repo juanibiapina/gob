@@ -1,0 +1,163 @@
+namespace gob.core
+
+/// A command in a directory, with everything gob remembers about running it. At most one run is
+/// live: `active` is the only place a live run can be.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: str
+    pub command: Vec<str>
+    pub workdir: str
+    pub description: str = ""
+    pub blocked: bool = false
+    /// The number the next run gets; numbers are never reused.
+    pub next_seq: u64 = 1
+    pub created: Stamp
+    pub stats: Stats = Stats {}
+    /// Oldest first.
+    pub history: Vec<EndedRun> = []
+    pub active: Option<ActiveRun> = .None
+}
+
+/// What identifies a command: its words, NUL-joined and hashed, as stored in the database.
+pub fn signature(command: [str]) -> str {
+    let joined = std.bytes.Bytes.new()
+    for i in 0..command.len() {
+        if i > 0 { joined.push_byte(0) }
+        joined.push_str(command[i])
+    }
+    let hash = std.crypto.Sha256.new()
+    hash.update(joined.view_of())
+    std.enc.hex_32(hash.finish())
+}
+
+pub fn Job.command_text(j: Job) -> str { std.text.join(j.command, " ") }
+
+/// The run a stopped or running job was last seen in.
+pub fn Job.latest(j: Job) -> Option<RunInfo> {
+    if j.active is .Some(run) { return .Some(run.info.clone()) }
+    if j.history.len() == 0 { .None } else { .Some(j.history[j.history.len() - 1].info.clone()) }
+}
+
+/// When the job last did something, which is what lists are sorted by.
+pub fn Job.last_activity(j: Job) -> Stamp {
+    match j.latest() { .Some(info) => info.started, .None => j.created }
+}
+
+/// Puts a finished run where its start time belongs.
+pub fn Job.record(mut j: Job, move run: EndedRun) {
+    j.history.push(move run)
+    let at = j.history.len() - 1
+    while at > 0 && j.history[at].info.started.is_before(j.history[at - 1].info.started) {
+        j.history.swap(at, at - 1)
+        at -= 1
+    }
+}
+
+pub fn Phase.label(p: Phase) -> str {
+    match p { .Running { .. } => "running", .Stopping { .. } | .StopFailed { .. } => "stopping" }
+}
+
+/// A job as clients see it.
+@derive(Eq, Show, std.Json)
+pub struct JobView {
+    pub id: str
+    pub pid: u32
+    pub status: str
+    @std.Json(omit_empty: true)
+    pub stop_error: str = ""
+    pub command: Vec<str>
+    pub workdir: str
+    @std.Json(omit_empty: true)
+    pub description: str = ""
+    pub blocked: bool = false
+    pub created_at: str
+    pub started_at: str
+    @std.Json(omit_empty: true)
+    pub stopped_at: str = ""
+    pub stdout_path: str
+    pub stderr_path: str
+    @std.Json(omit_empty: true)
+    pub exit_code: Option<u8> = .None
+    @std.Json(omit_empty: true)
+    pub ports: Vec<Port> = []
+    pub run_count: u64
+    pub success_count: u64
+    pub failure_count: u64
+    pub success_rate: f64
+    pub avg_duration_ms: u64
+    pub failure_avg_duration_ms: u64
+    pub min_duration_ms: u64
+    pub max_duration_ms: u64
+    /// Zero when the job rarely finishes on its own.
+    pub expected_duration_ms: u64
+    pub expected_upper_duration_ms: u64
+}
+
+/// A run as clients see it.
+@derive(Eq, Show, std.Json)
+pub struct RunView {
+    pub id: str
+    pub job_id: str
+    pub pid: u32
+    pub status: str
+    @std.Json(omit_empty: true)
+    pub exit_code: Option<u8> = .None
+    pub stdout_path: str
+    pub stderr_path: str
+    pub started_at: str
+    @std.Json(omit_empty: true)
+    pub stopped_at: str = ""
+    pub duration_ms: u64
+}
+
+priv fn exit_code(exit: Exit) -> Option<u8> {
+    match exit { .Code(code) => .Some(code), .Killed => .None }
+}
+
+pub fn Job.view(j: Job) -> JobView {
+    let expected = estimate(j.history) ?? Estimate { typical_ms: 0, upper_ms: 0 }
+    let v = JobView {
+        id: j.id.clone(), pid: 0, status: "stopped", command: j.command.clone(), workdir: j.workdir.clone()
+        description: j.description.clone(), blocked: j.blocked, created_at: j.created.text(), started_at: ""
+        stdout_path: "", stderr_path: "", run_count: j.stats.runs, success_count: j.stats.successes
+        failure_count: j.stats.failures, success_rate: j.stats.success_rate()
+        avg_duration_ms: j.stats.success_avg_ms(), failure_avg_duration_ms: j.stats.failure_avg_ms()
+        min_duration_ms: j.stats.min_ms, max_duration_ms: j.stats.max_ms
+        expected_duration_ms: expected.typical_ms, expected_upper_duration_ms: expected.upper_ms
+    }
+    if j.latest() is .Some(info) {
+        v.pid = info.pid
+        v.started_at = info.started.text()
+        v.stdout_path = info.stdout_path.clone()
+        v.stderr_path = info.stderr_path.clone()
+    }
+    match j.active {
+        .Some(run) => {
+            v.status = run.phase.label()
+            v.ports = run.ports.clone()
+            if run.phase is .StopFailed { error, .. } { v.stop_error = error.clone() }
+        },
+        .None => if j.history.len() > 0 {
+            let last = j.history[j.history.len() - 1]
+            v.stopped_at = last.ended.text()
+            v.exit_code = exit_code(last.exit)
+        },
+    }
+    v
+}
+
+pub fn ActiveRun.view(r: ActiveRun, job_id: str, now: Stamp) -> RunView {
+    RunView {
+        id: r.info.id.clone(), job_id: job_id.clone(), pid: r.info.pid, status: r.phase.label()
+        stdout_path: r.info.stdout_path.clone(), stderr_path: r.info.stderr_path.clone()
+        started_at: r.info.started.text(), duration_ms: r.info.started.until(now)
+    }
+}
+
+pub fn EndedRun.view(r: EndedRun, job_id: str) -> RunView {
+    RunView {
+        id: r.info.id.clone(), job_id: job_id.clone(), pid: r.info.pid, status: "stopped"
+        exit_code: exit_code(r.exit), stdout_path: r.info.stdout_path.clone(), stderr_path: r.info.stderr_path.clone()
+        started_at: r.info.started.text(), stopped_at: r.ended.text(), duration_ms: r.duration_ms()
+    }
+}

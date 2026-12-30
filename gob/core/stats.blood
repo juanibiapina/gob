@@ -1,0 +1,152 @@
+namespace gob.core
+
+/// What a run counts as. Only runs that ended on their own say anything about the command.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Success, Failure, Uncounted }
+
+pub fn EndedRun.outcome(r: EndedRun) -> Outcome {
+    if r.ending is .Interrupted { return .Uncounted }
+    match r.exit {
+        .Code(code) => if code == 0 { .Success } else { .Failure },
+        .Killed => .Uncounted,
+    }
+}
+
+/// Totals over a job's finished runs. Kept rather than derived: older runs were timed to the
+/// second in the database, while these totals hold what was measured.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub runs: u64 = 0
+    pub successes: u64 = 0
+    pub failures: u64 = 0
+    pub success_ms: u64 = 0
+    pub failure_ms: u64 = 0
+    pub min_ms: u64 = 0
+    pub max_ms: u64 = 0
+}
+
+priv fn mean(total: u64, n: u64) -> u64 { if n == 0 { 0 } else { total / n } }
+
+pub fn Stats.success_avg_ms(s: Stats) -> u64 { mean(s.success_ms, s.successes) }
+pub fn Stats.failure_avg_ms(s: Stats) -> u64 { mean(s.failure_ms, s.failures) }
+
+/// Percentage of runs that succeeded, 0 to 100.
+pub fn Stats.success_rate(s: Stats) -> f64 {
+    if s.runs == 0 { 0.0 } else { s.successes.to_f64() / s.runs.to_f64() * 100.0 }
+}
+
+pub fn Stats.add(s: Stats, run: EndedRun) -> Stats {
+    let ms = run.duration_ms()
+    let next = Stats {
+        runs: s.runs + 1
+        min_ms: if s.runs == 0 || ms < s.min_ms { ms } else { s.min_ms }
+        max_ms: if s.runs == 0 || ms > s.max_ms { ms } else { s.max_ms }
+        ..s
+    }
+    match run.outcome() {
+        .Success => { next.successes += 1; next.success_ms += ms },
+        .Failure => { next.failures += 1; next.failure_ms += ms },
+        .Uncounted => {},
+    }
+    next
+}
+
+/// Takes `run` back out; `rest` are the runs that stay, which decide the new extremes.
+/// Saturates, because totals and timings written by older versions need not agree.
+pub fn Stats.remove(s: Stats, run: EndedRun, rest: [EndedRun]) -> Stats {
+    let ms = run.duration_ms()
+    let next = Stats { runs: s.runs.saturating_sub(1), min_ms: 0, max_ms: 0, ..s }
+    match run.outcome() {
+        .Success => {
+            next.successes = next.successes.saturating_sub(1)
+            next.success_ms = next.success_ms.saturating_sub(ms)
+        },
+        .Failure => {
+            next.failures = next.failures.saturating_sub(1)
+            next.failure_ms = next.failure_ms.saturating_sub(ms)
+        },
+        .Uncounted => {},
+    }
+    for i in 0..rest.len() {
+        let d = rest[i].duration_ms()
+        if i == 0 || d < next.min_ms { next.min_ms = d }
+        if i == 0 || d > next.max_ms { next.max_ms = d }
+    }
+    next
+}
+
+/// How long a run that finishes on its own takes.
+@derive(Copy, Eq, Show)
+pub struct Estimate {
+    /// Half of such runs are done by now.
+    pub typical_ms: u64
+    /// Nine in ten are. Never below `typical_ms`.
+    pub upper_ms: u64
+}
+
+/// Runs lose half their weight every this many runs, so the estimate follows a changing job.
+priv const HALF_LIFE_RUNS: f64 = 10.0
+priv const MAX_RUNS: u64 = 500
+priv const ROUNDING: f64 = 0.000_000_001
+
+@derive(Copy, Eq)
+priv enum Sample { Ignored, Finished, Censored }
+
+/// A run cut short still tells us the job takes at least that long, so it counts as censored.
+/// Exit codes of 128 plus a signal are shells reporting a killed command.
+priv fn sample_of(run: EndedRun) -> Sample {
+    if run.ending is .Interrupted { return .Censored }
+    match run.exit {
+        .Killed => .Censored,
+        .Code(code) => match code {
+            129 | 130 | 137 | 143 => .Censored,
+            0 => if run.ending is .Unrecorded { .Ignored } else { .Finished },
+            _ => .Ignored,
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Observation { ms: u64, finished: bool, weight: f64 }
+
+/// The Kaplan-Meier survival curve of `runs` (oldest first), read at one half and one tenth.
+/// `None` when too few runs finish on their own to say, as with servers and watchers.
+pub fn estimate(runs: [EndedRun]) -> Option<Estimate> {
+    let first = runs.len().saturating_sub(MAX_RUNS)
+    let seen: Vec<Observation> = []
+    let at_risk: f64 = 0.0
+    for i in first..runs.len() {
+        let kind = sample_of(runs[i])
+        if kind is .Ignored { continue }
+        let age = runs.len() - 1 - i
+        let weight = std.f64.pow(0.5, age.to_f64() / HALF_LIFE_RUNS)
+        seen.push(Observation { ms: runs[i].duration_ms(), finished: kind is .Finished, weight })
+        at_risk += weight
+    }
+    seen.sort_by { a, b => a.ms.cmp(b.ms) }
+
+    let survival: f64 = 1.0
+    let last_finish: u64 = 0
+    let typical: Option<u64> = .None
+    let upper: Option<u64> = .None
+    let i: u64 = 0
+    while i < seen.len() {
+        let ms = seen[i].ms
+        let finished: f64 = 0.0
+        let leaving: f64 = 0.0
+        while i < seen.len() && seen[i].ms == ms {
+            if seen[i].finished { finished += seen[i].weight }
+            leaving += seen[i].weight
+            i += 1
+        }
+        if finished > 0.0 {
+            survival *= 1.0 - finished / at_risk
+            last_finish = ms
+            if typical is .None && survival < 0.5 { typical = .Some(ms) }
+            if upper is .None && survival <= 0.1 + ROUNDING { upper = .Some(ms) }
+        }
+        at_risk -= leaving
+    }
+    let typical_ms = std.num.max(typical?, 1)
+    .Some(Estimate { typical_ms, upper_ms: std.num.max(upper ?? last_finish, typical_ms) })
+}

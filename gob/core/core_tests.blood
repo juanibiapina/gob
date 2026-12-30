@@ -1,0 +1,140 @@
+namespace gob.core
+
+priv const T0: i64 = 1_790_000_000_000
+
+priv fn at(ms: i64) -> Stamp { Stamp { unix_ms: T0 + ms } }
+
+priv fn info(n: i64) -> RunInfo {
+    RunInfo { id: "abc-$n", pid: 100, stdout_path: "o", stderr_path: "e", started: at(n * 100_000) }
+}
+
+priv fn ended(n: i64, ms: i64, exit: Exit, ending: Ending) -> EndedRun {
+    let started = info(n)
+    EndedRun { info: started, ended: at(n * 100_000 + ms), exit, ending }
+}
+
+priv fn draw_ended(mut t: std.Tape, n: i64) -> EndedRun {
+    let exit: Exit = if t.pick(5) == 0 { .Killed } else { .Code([0u8, 0, 1, 130, 143][t.pick(5)]) }
+    let ending: Ending = match t.pick(4) { 0 => .Interrupted, 1 => .Unrecorded, _ => .Natural }
+    ended(n, t.pick(90_000).to_i64(), exit, ending)
+}
+
+test "a stamp prints and reads back in its own zone" {
+    let s = Stamp.parse("2026-01-02T15:04:05.678-03:30")?
+    assert s.text() == "2026-01-02T15:04:05.678-03:30"
+    assert Stamp.parse("2026-01-02T18:34:05Z")?.unix_ms == s.unix_ms - 678
+    assert Stamp.parse("2026-01-02T18:34:05Z")?.text() == "2026-01-02T18:34:05.000Z"
+}
+
+test "every stamp survives its text" {
+    verify.property(seed: 1, trials: 300) { mut t =>
+        let offset_s = (t.int_span(-56, 56)) * 900
+        let s = Stamp { unix_ms: t.int_span(0, 4_000_000_000_000), offset_s }
+        (try Stamp.parse(s.text())).ok() == .Some(s)
+    }
+}
+
+test "durations read the way people say them" {
+    assert duration_text(0) == "0ms"
+    assert duration_text(999) == "999ms"
+    assert duration_text(1_500) == "1.5s"
+    assert duration_text(200_000) == "3m20s"
+    assert duration_text(7_500_000) == "2h5m"
+    assert ago_text(59_999) == "just now"
+    assert ago_text(60_000) == "1 min ago"
+    assert ago_text(3 * 3_600_000) == "3 hours ago"
+    assert ago_text(24 * 3_600_000) == "1 day ago"
+}
+
+test "a job that finishes has an estimate, one that is always stopped has none" {
+    let finishing = [ended(i, 1_000, .Code(0), .Natural) for i in 1i64..4]
+    assert estimate(finishing) == .Some(Estimate { typical_ms: 1_000, upper_ms: 1_000 })
+    let stopped = [ended(i, 1_000, .Killed, .Interrupted) for i in 1i64..4]
+    assert estimate(stopped) is .None
+    assert estimate([]) is .None
+}
+
+test "runs cut short push the estimate up, and failures say nothing" {
+    let runs: Vec<EndedRun> = [ended(1, 1_000, .Code(0), .Natural), ended(2, 5_000, .Killed, .Interrupted), ended(3, 9_000, .Code(0), .Natural)]
+    let e = estimate(runs) ?? Estimate { typical_ms: 0, upper_ms: 0 }
+    assert e.typical_ms == 9_000
+    runs.push(ended(4, 10, .Code(1), .Natural))
+    let same = estimate(runs) ?? Estimate { typical_ms: 0, upper_ms: 0 }
+    assert same.typical_ms == 9_000
+}
+
+test "an estimate lies within the runs it came from" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let n = t.pick(40) + 1
+        let runs = [draw_ended(mut t, i.to_i64()) for i in 0..n]
+        match estimate(runs) {
+            .None => true,
+            .Some(e) => {
+                let longest: u64 = 1
+                for r in runs { longest = std.num.max(longest, r.duration_ms()) }
+                e.typical_ms >= 1 && e.typical_ms <= e.upper_ms && e.upper_ms <= longest
+            },
+        }
+    }
+}
+
+test "removing a run undoes adding it" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let n = t.pick(12) + 1
+        let runs = [draw_ended(mut t, i.to_i64()) for i in 0..n]
+        let before = Stats {}
+        for i in 0..n - 1 { before = before.add(runs[i]) }
+        let after = before.add(runs[n - 1])
+        after.remove(runs[n - 1], runs[0..n - 1]) == before && after.successes + after.failures <= after.runs
+    }
+}
+
+priv fn draw_text(mut t: std.Tape) -> str { "x${t.utf8(12)}" }
+
+priv fn draw_request(mut t: std.Tape) -> Request {
+    let id = draw_text(mut t)
+    let force = t.bool()
+    let env = t.vec<str>(3) { mut t => draw_text(mut t) }
+    let command = t.vec<str>(4) { mut t => t.utf8(12) }
+    match t.pick(20) {
+        0 => .Ping, 1 => .Version, 2 => .Shutdown, 3 => .StopAll,
+        4 => .List { workdir: t.utf8(12) },
+        5 => .Subscribe { workdir: t.utf8(12) },
+        6 => .Add { command, workdir: id, description: t.utf8(12), blocked: force, env },
+        7 => .Create { command, workdir: id, description: t.utf8(12), blocked: force },
+        8 => .Start { job_id: id, env },
+        9 => .Restart { job_id: id, env },
+        10 => .Stop { job_id: id, force },
+        11 => .StopRequest { job_id: id, force },
+        12 => .Signal { job_id: id, signal: t.int_span(0, 64).to_i32() },
+        13 => .Remove { job_id: id },
+        14 => .RemoveRun { run_id: id },
+        15 => .GetJob { job_id: id },
+        16 => .Stats { job_id: id },
+        17 => .Runs { job_id: id },
+        18 => .JobPorts { job_id: id },
+        _ => .AllPorts { workdir: t.utf8(12) },
+    }
+}
+
+test "every request survives the wire on one line" {
+    verify.property(seed: 4, trials: 500) { mut t =>
+        let r = draw_request(mut t)
+        let line = r.encode()
+        !line.contains("\n") && (try Request.decode(line)).ok() == .Some(r)
+    }
+}
+
+test "arbitrary text is refused or means one request" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(200)
+    if (try Request.decode(text)).ok() is .Some(r) { assert Request.decode(r.encode())? == r }
+}
+
+test "requests from the Go client still decode" {
+    assert Request.decode("{\"type\":\"ping\"}")? == .Ping
+    assert Request.decode("{\"type\":\"version\",\"payload\":{\"client_version\":\"3.10.1\"}}")? == .Version
+    let refused = try Request.decode("{\"type\":\"stop\",\"payload\":{}}")
+    assert refused is .Err(e) && "$e" == "missing job_id"
+    let unknown = try Request.decode("{\"type\":\"dance\"}")
+    assert unknown is .Err(e) && "$e" == "unknown request type: dance"
+}

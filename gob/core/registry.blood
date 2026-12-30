@@ -1,0 +1,463 @@
+namespace gob.core
+
+/// Why gob will not do what it was asked. The text is what the user reads.
+@derive(Eq)
+pub enum Refusal {
+    EmptyCommand
+    JobNotFound(str)
+    RunNotFound(str)
+    Blocked { description: str }
+    AlreadyRunning(str)
+    NotRunning(str)
+    JobStillRunning(str)
+    RunStillActive(str)
+    NoFreeId
+}
+
+impl Show for Refusal {
+    fn show(r: Self, mut out: str) {
+        match r {
+            .EmptyCommand => out.push("empty command"),
+            .JobNotFound(id) => out.push("job not found: $id"),
+            .RunNotFound(id) => out.push("run not found: $id"),
+            .Blocked { description } => {
+                out.push("job is blocked")
+                if !description.is_empty() { out.push(": $description") }
+            },
+            .AlreadyRunning(id) => out.push("job $id is already running (use 'gob restart' to restart a running job)"),
+            .NotRunning(id) => out.push("job $id is not running"),
+            .JobStillRunning(id) => out.push("cannot remove running job: $id (use 'stop' first)"),
+            .NoFreeId => out.push("every job ID is taken; remove some jobs first"),
+            .RunStillActive(id) => out.push("cannot remove active run: $id (stop the job first)"),
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EventKind {
+    JobAdded, JobStarted, JobStopped, JobStopping, JobStopFailed, JobRemoved, JobUpdated
+    RunStarted, RunStopped, RunRemoved, PortsUpdated
+}
+
+/// Something subscribers hear about, with the job as it was right after.
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    @std.Json(rename: "type")
+    pub kind: EventKind
+    pub job_id: str
+    pub job: JobView
+    @std.Json(omit_empty: true)
+    pub run: Option<RunView> = .None
+    @std.Json(omit_empty: true)
+    pub ports: Vec<Port> = []
+    pub job_count: u64
+    pub running_job_count: u64
+}
+
+/// What the outside world must do after a change, in order. Naming a job or run rather than
+/// copying it is safe because effects are carried out before the next change.
+@derive(Eq, Show)
+pub enum Effect {
+    InsertJob(str)
+    UpdateJob(str)
+    DeleteJob(str)
+    InsertRun { job_id: str }
+    FinishRun { job_id: str, run_id: str }
+    DeleteRun(str)
+    RemoveLogs { stdout_path: str, stderr_path: str }
+    Publish(Event)
+}
+
+/// A run about to start. Linear: whoever holds one must report how the launch went, so no run
+/// number is spent and no job is created for a process that never existed.
+pub linear struct Launch {
+    pub command: Vec<str>
+    pub workdir: str
+    pub stdout_path: str
+    pub stderr_path: str
+    priv run_id: str
+    priv target: Target
+}
+
+priv enum Target { Existing(str), Fresh(Job) }
+
+pub enum Added {
+    AlreadyRunning(str)
+    Start(Launch)
+}
+
+/// What asking for a stop came to.
+@derive(Eq, Show)
+pub enum StopAsk {
+    /// Nothing is running; `pid` is that of the last run, or zero.
+    Idle { pid: u32 }
+    /// The run must now be terminated.
+    Begin { run_id: str, pid: u32 }
+    /// An earlier stop is still under way.
+    UnderWay { run_id: str, pid: u32 }
+}
+
+/// How a run someone waits for stands.
+@derive(Eq, Show)
+pub enum StopProgress { Pending, Stopped, Failed(str) }
+
+/// Every job gob knows. All changes go through its methods.
+pub struct Registry {
+    priv jobs: Vec<Job>
+    priv log_dir: str
+}
+
+pub fn Registry.new(log_dir: str, move jobs: Vec<Job>) -> Registry {
+    Registry { jobs: move jobs, log_dir: log_dir.clone() }
+}
+
+pub fn Registry.len(r: Registry) -> u64 { r.jobs.len() }
+
+pub fn Registry.running(r: Registry) -> u64 {
+    let n: u64 = 0
+    for job in r.jobs { if job.active is .Some(_) { n += 1 } }
+    n
+}
+
+pub fn Registry.find(r: Registry, job_id: str) -> Option<view Job> {
+    for i in 0..r.jobs.len() { if r.jobs[i].id == job_id { return .Some(r.jobs[i]) } }
+    .None
+}
+
+priv fn index_of(r: Registry, job_id: str) -> u64 fails { Refusal } {
+    for i in 0..r.jobs.len() { if r.jobs[i].id == job_id { return i } }
+    fail .JobNotFound(job_id.clone())
+}
+
+priv fn index_of_command(r: Registry, command: [str], workdir: str) -> Option<u64> {
+    for i in 0..r.jobs.len() {
+        if r.jobs[i].workdir == workdir && r.jobs[i].command.view_of() == command { return .Some(i) }
+    }
+    .None
+}
+
+priv const ID_CHARS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+priv const ID_LEN: u64 = 3
+priv const ID_SPACE: u64 = 62 * 62 * 62
+
+priv fn id_of(n: u64) -> str {
+    let out = ""
+    let rest = n % ID_SPACE
+    for _ in 0..ID_LEN {
+        let at = rest % 62
+        out.push(ID_CHARS[at..at + 1])
+        rest /= 62
+    }
+    out
+}
+
+/// Whether `id` names a job or prefixes a run. Runs of merged jobs keep the ID of the job that
+/// is gone, so reusing it would produce the same run ID twice.
+priv fn is_id_taken(r: Registry, id: str) -> bool {
+    let prefix = "$id-"
+    for job in r.jobs {
+        if job.id == id { return true }
+        for run in job.history { if run.info.id.starts_with(prefix) { return true } }
+    }
+    false
+}
+
+/// The first free ID from `draw` onwards.
+priv fn free_id(r: Registry, draw: u64) -> str fails { Refusal } {
+    let start = draw % ID_SPACE
+    for step in 0..ID_SPACE {
+        let id = id_of(start + step)
+        if !is_id_taken(r, id) { return id }
+    }
+    fail .NoFreeId
+}
+
+priv fn publish(r: Registry, at: u64, kind: EventKind, move run: Option<RunView>, mut fx: Vec<Effect>) {
+    let job = r.jobs[at]
+    fx.push(.Publish(Event {
+        kind, job_id: job.id.clone(), job: job.view(), run: move run, job_count: r.len(), running_job_count: r.running()
+    }))
+}
+
+/// Takes over a description and blocked flag from a repeated `add`. An empty description means
+/// none was given, so the old one stays.
+priv fn revise(mut job: Job, description: str, blocked: bool) -> bool {
+    let renamed = !description.is_empty() && job.description != description
+    let changed = renamed || job.blocked != blocked
+    if renamed { job.description = description.clone() }
+    job.blocked = blocked
+    changed
+}
+
+priv fn launch_of(r: Registry, job: Job, move target: Target) -> Launch {
+    let run_id = "${job.id}-${job.next_seq}"
+    Launch {
+        command: job.command.clone(), workdir: job.workdir.clone()
+        stdout_path: "${r.log_dir}/$run_id.stdout.log", stderr_path: "${r.log_dir}/$run_id.stderr.log"
+        run_id, target: move target
+    }
+}
+
+/// Finds or creates the job for a command and asks for a run of it. `draw` is any random number.
+pub fn Registry.add(
+    mut r: Registry, command: Vec<str>, workdir: str, description: str, blocked: bool, now: Stamp, draw: u64,
+    mut fx: Vec<Effect>,
+) -> Added fails { Refusal } {
+    if command.len() == 0 { fail .EmptyCommand }
+    if index_of_command(r, command, workdir) is .Some(at) {
+        let changed = revise(mut r.jobs[at], description, blocked)
+        if changed { fx.push(.UpdateJob(r.jobs[at].id.clone())) }
+        if blocked { fail .Blocked { description: r.jobs[at].description.clone() } }
+        if r.jobs[at].active is .Some(_) {
+            if changed { publish(r, at, .JobUpdated, .None, mut fx) }
+            return .AlreadyRunning(r.jobs[at].id.clone())
+        }
+        return .Start(launch_of(r, r.jobs[at], .Existing(r.jobs[at].id.clone())))
+    }
+    let job = new_job(r, command, workdir, description, blocked, now, draw)?
+    if blocked {
+        insert(mut r, move job, mut fx)
+        fail .Blocked { description: description.clone() }
+    }
+    let twin = job.clone()
+    .Start(launch_of(r, twin, .Fresh(move job)))
+}
+
+/// Finds or creates the job for a command without running it.
+pub fn Registry.create(
+    mut r: Registry, command: Vec<str>, workdir: str, description: str, blocked: bool, now: Stamp, draw: u64,
+    mut fx: Vec<Effect>,
+) -> str fails { Refusal } {
+    if command.len() == 0 { fail .EmptyCommand }
+    if index_of_command(r, command, workdir) is .Some(at) {
+        if revise(mut r.jobs[at], description, blocked) {
+            fx.push(.UpdateJob(r.jobs[at].id.clone()))
+            publish(r, at, .JobUpdated, .None, mut fx)
+        }
+        return r.jobs[at].id.clone()
+    }
+    let job = new_job(r, command, workdir, description, blocked, now, draw)?
+    let id = job.id.clone()
+    insert(mut r, move job, mut fx)
+    id
+}
+
+priv fn new_job(
+    r: Registry, command: Vec<str>, workdir: str, description: str, blocked: bool, now: Stamp, draw: u64,
+) -> Job fails { Refusal } {
+    Job {
+        id: free_id(r, draw)?, command: command.clone(), workdir: workdir.clone(), description: description.clone()
+        blocked, created: now
+    }
+}
+
+priv fn insert(mut r: Registry, move job: Job, mut fx: Vec<Effect>) {
+    fx.push(.InsertJob(job.id.clone()))
+    r.jobs.push(move job)
+    publish(r, r.jobs.len() - 1, .JobAdded, .None, mut fx)
+}
+
+/// Asks for a run of a stopped job.
+pub fn Registry.start(r: Registry, job_id: str) -> Launch fails { Refusal } {
+    let job = r.jobs[index_of(r, job_id)?]
+    if job.blocked { fail .Blocked { description: job.description.clone() } }
+    if job.active is .Some(_) { fail .AlreadyRunning(job_id.clone()) }
+    launch_of(r, job, .Existing(job_id.clone()))
+}
+
+/// The process of `launch` is running as `pid`. Answers the job's ID, or refuses when the job was
+/// removed since the launch was asked for, and then the caller must end the process.
+pub fn Registry.launched(mut r: Registry, move launch: Launch, pid: u32, now: Stamp, mut fx: Vec<Effect>) -> str fails { Refusal } {
+    let Launch { command: _, workdir: _, stdout_path, stderr_path, run_id, target } = move launch
+    let (at, kind): (u64, EventKind) = match move target {
+        .Fresh(job) => {
+            fx.push(.InsertJob(job.id.clone()))
+            r.jobs.push(move job)
+            (r.jobs.len() - 1, .JobAdded)
+        },
+        .Existing(id) => (index_of(r, id)?, .JobStarted),
+    }
+    r.jobs[at].next_seq += 1
+    r.jobs[at].active = .Some(ActiveRun { info: RunInfo { id: run_id, pid, stdout_path, stderr_path, started: now } })
+    let id = r.jobs[at].id.clone()
+    fx.push(.InsertRun { job_id: id.clone() })
+    fx.push(.UpdateJob(id.clone()))
+    publish(r, at, kind, .None, mut fx)
+    publish(r, at, .RunStarted, active_view(r.jobs[at], now), mut fx)
+    id
+}
+
+/// The process of `launch` never came to be, so nothing happened.
+pub fn Launch.abandon(move launch: Launch) {
+    let Launch { command: _, workdir: _, stdout_path: _, stderr_path: _, run_id: _, target: _ } = move launch
+}
+
+priv fn active_view(job: Job, now: Stamp) -> Option<RunView> {
+    match job.active { .Some(run) => .Some(run.view(job.id, now)), .None => .None }
+}
+
+/// Asks for the current run of a job to stop.
+pub fn Registry.stop(mut r: Registry, job_id: str, now: Stamp, mut fx: Vec<Effect>) -> StopAsk fails { Refusal } {
+    let at = index_of(r, job_id)?
+    let .Some(run) = r.jobs[at].active else {
+        return .Idle { pid: match r.jobs[at].latest() { .Some(info) => info.pid, .None => 0 } }
+    }
+    let run_id = run.info.id.clone()
+    let pid = run.info.pid
+    if run.phase is .Stopping { .. } { return .UnderWay { run_id, pid } }
+    let _ = r.advance(run_id, .StopAsked, now, mut fx)
+    .Begin { run_id, pid }
+}
+
+/// The process to signal in `job_id`; from now on its run counts as interrupted.
+pub fn Registry.signal(mut r: Registry, job_id: str, now: Stamp, mut fx: Vec<Effect>) -> u32 fails { Refusal } {
+    let at = index_of(r, job_id)?
+    let .Some(run) = r.jobs[at].active else { fail .NotRunning(job_id.clone()) }
+    let run_id = run.info.id.clone()
+    let pid = run.info.pid
+    let _ = r.advance(run_id, .Signalled, now, mut fx)
+    pid
+}
+
+priv fn index_of_active(r: Registry, run_id: str) -> Option<u64> {
+    for i in 0..r.jobs.len() {
+        if r.jobs[i].active is .Some(run) && run.info.id == run_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Feeds `input` to a live run. Answers whether it meant anything: news about a run that is
+/// already over is dropped.
+pub fn Registry.advance(mut r: Registry, run_id: str, input: RunInput, now: Stamp, mut fx: Vec<Effect>) -> bool {
+    let .Some(at) = index_of_active(r, run_id) else { return false }
+    let .Some(run) = std.mem.take(mut r.jobs[at].active) else { return false }
+    match run.phase.step(input) {
+        .Refused => {
+            r.jobs[at].active = .Some(run)
+            return false
+        },
+        .Live(phase) => {
+            run.phase = phase
+            r.jobs[at].active = .Some(run)
+            match input {
+                .StopAsked => publish(r, at, .JobStopping, active_view(r.jobs[at], now), mut fx),
+                .TreeSurvived(_) => publish(r, at, .JobStopFailed, active_view(r.jobs[at], now), mut fx),
+                .Signalled | .Exited(_) | .TreeGone => {},
+            }
+        },
+        .Over { exit, ending } => {
+            let ended = EndedRun { info: run.info, ended: now, exit, ending }
+            let id = r.jobs[at].id.clone()
+            let shown = ended.view(id)
+            r.jobs[at].stats = r.jobs[at].stats.add(ended)
+            r.jobs[at].record(ended)
+            fx.push(.FinishRun { job_id: id.clone(), run_id: run_id.clone() })
+            fx.push(.UpdateJob(id))
+            publish(r, at, .RunStopped, .Some(shown), mut fx)
+            publish(r, at, .JobStopped, .None, mut fx)
+        },
+    }
+    true
+}
+
+/// How the stop of `run_id` is going.
+pub fn Registry.stop_progress(r: Registry, run_id: str) -> StopProgress {
+    let .Some(at) = index_of_active(r, run_id) else { return .Stopped }
+    if r.jobs[at].active is .Some(run) && run.phase is .StopFailed { error, .. } { return .Failed(error.clone()) }
+    .Pending
+}
+
+/// The run and process of a job that is running, for a port scan.
+pub fn Registry.scan_target(r: Registry, job_id: str) -> Option<(str, u32)> fails { Refusal } {
+    match r.jobs[index_of(r, job_id)?].active {
+        .Some(run) => .Some((run.info.id.clone(), run.info.pid)),
+        .None => .None,
+    }
+}
+
+/// Records the sockets a scan of `run_id` found.
+pub fn Registry.found_ports(mut r: Registry, run_id: str, ports: Vec<Port>, mut fx: Vec<Effect>) {
+    let .Some(at) = index_of_active(r, run_id) else { return }
+    let .Some(run) = r.jobs[at].active else { return }
+    if same_ports(run.ports, ports) { return }
+    let .Some(old) = std.mem.take(mut r.jobs[at].active) else { return }
+    r.jobs[at].active = .Some(ActiveRun { ports: ports.clone(), ..old })
+    let job = r.jobs[at]
+    fx.push(.Publish(Event {
+        kind: .PortsUpdated, job_id: job.id.clone(), job: job.view(), ports: ports.clone()
+        job_count: r.len(), running_job_count: r.running()
+    }))
+}
+
+/// Whether two scans found the same sockets; the kernel lists them in no fixed order.
+priv fn same_ports(a: Vec<Port>, b: Vec<Port>) -> bool {
+    if a.len() != b.len() { return false }
+    for port in a { if !b.contains(port) { return false } }
+    true
+}
+
+/// Forgets a stopped job and all its runs. Answers the PID it last ran as.
+pub fn Registry.remove(mut r: Registry, job_id: str, mut fx: Vec<Effect>) -> u32 fails { Refusal } {
+    let at = index_of(r, job_id)?
+    if r.jobs[at].active is .Some(_) { fail .JobStillRunning(job_id.clone()) }
+    let job = r.jobs.remove(at) ?? fail .JobNotFound(job_id.clone())
+    for run in job.history {
+        fx.push(.RemoveLogs { stdout_path: run.info.stdout_path.clone(), stderr_path: run.info.stderr_path.clone() })
+    }
+    fx.push(.DeleteJob(job_id.clone()))
+    fx.push(.Publish(Event {
+        kind: .JobRemoved, job_id: job_id.clone(), job: job.view(), job_count: r.len(), running_job_count: r.running()
+    }))
+    match job.latest() { .Some(info) => info.pid, .None => 0 }
+}
+
+/// Forgets one finished run and takes it out of the job's totals.
+pub fn Registry.remove_run(mut r: Registry, run_id: str, mut fx: Vec<Effect>) fails { Refusal } {
+    if index_of_active(r, run_id) is .Some(_) { fail .RunStillActive(run_id.clone()) }
+    for at in 0..r.jobs.len() {
+        for k in 0..r.jobs[at].history.len() {
+            if r.jobs[at].history[k].info.id != run_id { continue }
+            let run = r.jobs[at].history.remove(k) ?? fail .RunNotFound(run_id.clone())
+            r.jobs[at].stats = r.jobs[at].stats.remove(run, r.jobs[at].history)
+            let id = r.jobs[at].id.clone()
+            let shown = run.view(id)
+            fx.push(.RemoveLogs { stdout_path: run.info.stdout_path, stderr_path: run.info.stderr_path })
+            fx.push(.DeleteRun(run_id.clone()))
+            fx.push(.UpdateJob(id))
+            publish(r, at, .RunRemoved, .Some(shown), mut fx)
+            return
+        }
+    }
+    fail .RunNotFound(run_id.clone())
+}
+
+pub fn Registry.view(r: Registry, job_id: str) -> JobView fails { Refusal } {
+    r.jobs[index_of(r, job_id)?].view()
+}
+
+/// Jobs with the most recently active first; an empty `workdir` means every directory.
+pub fn Registry.list(r: Registry, workdir: str) -> Vec<JobView> {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..r.jobs.len() {
+        if workdir.is_empty() || r.jobs[i].workdir == workdir { order.push((r.jobs[i].last_activity().unix_ms, i)) }
+    }
+    order.sort_by { a, b =>
+        if a.0 == b.0 { r.jobs[a.1].id.cmp(r.jobs[b.1].id) } else { b.0.cmp(a.0) }
+    }
+    [r.jobs[at.1].view() for at in order]
+}
+
+/// A job's runs, newest first.
+pub fn Registry.runs(r: Registry, job_id: str, now: Stamp) -> Vec<RunView> fails { Refusal } {
+    let job = r.jobs[index_of(r, job_id)?]
+    let out: Vec<RunView> = []
+    if job.active is .Some(run) { out.push(run.view(job_id, now)) }
+    for i in 0..job.history.len() { out.push(job.history[job.history.len() - 1 - i].view(job_id)) }
+    out
+}
+
+/// IDs of the jobs that are running.
+pub fn Registry.running_ids(r: Registry, workdir: str) -> Vec<str> {
+    [job.id.clone() for job in r.jobs if job.active is .Some(_) && (workdir.is_empty() || job.workdir == workdir)]
+}

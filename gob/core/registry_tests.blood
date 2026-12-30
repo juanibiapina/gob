@@ -1,0 +1,181 @@
+namespace gob.core
+
+priv fn now_at(n: i64) -> Stamp { Stamp { unix_ms: 1_790_000_000_000 + n } }
+
+/// A database that does only what the effects say.
+priv struct Shadow { jobs: Vec<Job> }
+
+priv fn shadow_index(s: Shadow, id: str) -> u64 fails { NotFound } {
+    for i in 0..s.jobs.len() { if s.jobs[i].id == id { return i } }
+    fail NotFound {}
+}
+
+/// Carries out `fx`, copying from the registry only the rows each effect names.
+priv fn carry_out(mut s: Shadow, r: Registry, mut fx: Vec<Effect>) fails { NotFound } {
+    for e in fx {
+        match e {
+            .InsertJob(id) => {
+                let job = (r.find(id) ?? fail NotFound {}).to_owned()
+                s.jobs.push(Job { history: [], active: .None, ..job })
+            },
+            .UpdateJob(id) => {
+                let job = (r.find(id) ?? fail NotFound {}).to_owned()
+                let at = shadow_index(s, id)?
+                let history = s.jobs[at].history.clone()
+                let active = s.jobs[at].active.clone()
+                s.jobs[at] = Job { history, active, ..job }
+            },
+            .DeleteJob(id) => { let _ = s.jobs.remove(shadow_index(s, id)?)? },
+            .InsertRun { job_id } => {
+                let job = (r.find(job_id) ?? fail NotFound {}).to_owned()
+                s.jobs[shadow_index(s, job_id)?].active = job.active
+            },
+            .FinishRun { job_id, run_id } => {
+                let at = shadow_index(s, job_id)?
+                let job = (r.find(job_id) ?? fail NotFound {}).to_owned()
+                s.jobs[at].active = .None
+                for run in job.history { if run.info.id == run_id { s.jobs[at].record(run.clone()) } }
+            },
+            .DeleteRun(id) => for i in 0..s.jobs.len() { s.jobs[i].history.retain { run => run.info.id != id } },
+            .RemoveLogs { .. } | .Publish(_) => {},
+        }
+    }
+    fx.clear()
+}
+
+/// What the database can hold of a live run: that it runs, not how its stop is going.
+priv fn as_stored(job: Job) -> Job {
+    let copy = job.clone()
+    if copy.active is .Some(run) { copy.active = .Some(ActiveRun { info: run.info.clone() }) }
+    copy
+}
+
+priv fn holds(r: Registry, s: Shadow) -> bool {
+    if s.jobs.len() != r.len() { return false }
+    let run_ids: Set<str> = Set.new()
+    for shadow in s.jobs {
+        let .Some(job) = r.find(shadow.id) else { return false }
+        if as_stored(job) != as_stored(shadow) { return false }
+        for run in job.history { if !run_ids.insert(run.info.id.clone()) { return false } }
+        if job.active is .Some(run) && !run_ids.insert(run.info.id.clone()) { return false }
+        if job.stats.runs != job.history.len() { return false }
+    }
+    true
+}
+
+/// One thing a user or the kernel might do, legal or not; refusals must change nothing.
+priv fn act(mut r: Registry, mut s: Shadow, mut t: std.Tape, step: i64) -> bool fails { NotFound } {
+    let fx: Vec<Effect> = []
+    let now = now_at(step * 1_000)
+    let known: Vec<str> = [job.id.clone() for job in s.jobs]
+    let id = if known.len() == 0 || t.pick(10) == 0 { "zzz" } else { known[t.pick(known.len())].clone() }
+    let run_id: str = match r.find(id) {
+        .Some(job) => match job.latest() { .Some(info) => info.id, .None => "none" },
+        .None => "none",
+    }
+    match t.pick(11) {
+        0 | 1 => {
+            let command: Vec<str> = ["cmd", "${t.pick(3)}"]
+            let added = try r.add(command, "/w${t.pick(2)}", "", t.pick(6) == 0, now, t.pick(3), mut fx)
+            match move added {
+                .Ok(.Start(launch)) => if t.pick(5) == 0 {
+                    launch.abandon()
+                } else {
+                    let _ = try r.launched(move launch, 7, now, mut fx)
+                },
+                .Ok(.AlreadyRunning(_)) | .Err(_) => {},
+            }
+        },
+        2 => { let _ = try r.create(["cmd", "${t.pick(3)}"], "/w0", "d", false, now, t.pick(3), mut fx) },
+        3 => match try r.start(id) {
+            .Ok(launch) => { let _ = try r.launched(move launch, 8, now, mut fx) },
+            .Err(_) => {},
+        },
+        4 => { let _ = try r.stop(id, now, mut fx) },
+        5 => { let _ = try r.signal(id, now, mut fx) },
+        6 => { let _ = r.advance(run_id, .Exited(if t.bool() { .Code(0) } else { .Killed }), now, mut fx) },
+        7 => { let _ = r.advance(run_id, .TreeGone, now, mut fx) },
+        8 => { let _ = r.advance(run_id, .TreeSurvived("still there"), now, mut fx) },
+        9 => { let _ = try r.remove(id, mut fx) },
+        _ => { let _ = try r.remove_run(run_id, mut fx) },
+    }
+    carry_out(mut s, r, mut fx)?
+    holds(r, s)
+}
+
+test "the database never drifts from memory, whatever happens in whatever order" {
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let r = Registry.new("/logs", [])
+        let s = Shadow { jobs: [] }
+        for step in 0i64..40 {
+            if !(act(mut r, mut s, mut t, step) ?? false) { return false }
+        }
+        true
+    }
+}
+
+priv fn begin(mut r: Registry, command: Vec<str>, now: Stamp, mut fx: Vec<Effect>) -> str fails { Refusal } {
+    match r.add(command, "/w", "", false, now, 0, mut fx)? {
+        .Start(launch) => r.launched(move launch, 42, now, mut fx)?,
+        .AlreadyRunning(id) => id,
+    }
+}
+
+priv fn kinds(fx: Vec<Effect>) -> Vec<EventKind> {
+    let out: Vec<EventKind> = []
+    for e in fx { if e is .Publish(event) { out.push(event.kind) } }
+    out
+}
+
+test "subscribers hear a run's life in order" {
+    let r = Registry.new("/logs", [])
+    let fx: Vec<Effect> = []
+    let id = begin(mut r, ["sleep", "1"], now_at(0), mut fx)?
+    let run_id = "$id-1"
+    let _ = r.stop(id, now_at(10), mut fx)?
+    assert r.stop_progress(run_id) == .Pending
+    assert r.view(id)?.status == "stopping"
+    let _ = r.advance(run_id, .TreeSurvived("process tree has 1 surviving processes"), now_at(20), mut fx)
+    assert r.view(id)?.stop_error == "process tree has 1 surviving processes"
+    let _ = r.advance(run_id, .Exited(.Killed), now_at(30), mut fx)
+    assert r.view(id)?.status == "stopping"
+    let _ = r.advance(run_id, .TreeGone, now_at(40), mut fx)
+    assert r.stop_progress(run_id) == .Stopped
+    assert r.view(id)?.status == "stopped"
+    let want: Vec<EventKind> = [.JobAdded, .RunStarted, .JobStopping, .JobStopFailed, .RunStopped, .JobStopped]
+    assert kinds(fx) == want
+}
+
+test "jobs are listed by when they last ran" {
+    let r = Registry.new("/logs", [])
+    let fx: Vec<Effect> = []
+    let old = begin(mut r, ["a"], now_at(0), mut fx)?
+    let new = begin(mut r, ["b"], now_at(10), mut fx)?
+    assert [j.id.clone() for j in r.list("/w")] == [new.clone(), old.clone()]
+    let _ = r.advance("$old-1", .Exited(.Code(0)), now_at(20), mut fx)
+    let _ = r.launched(r.start(old)?, 43, now_at(30), mut fx)?
+    assert [j.id.clone() for j in r.list("")] == [old, new]
+    assert r.list("/elsewhere").len() == 0
+}
+
+test "a new job never takes the ID of a merged one whose runs remain" {
+    let kept = Job { id: "xyz", command: ["a"], workdir: "/w", created: now_at(0), history: [EndedRun {
+        info: RunInfo { id: "000-1", pid: 1, stdout_path: "", stderr_path: "", started: now_at(0) }
+        ended: now_at(1), exit: .Code(0), ending: .Natural
+    }] }
+    let r = Registry.new("/logs", [kept])
+    let fx: Vec<Effect> = []
+    assert begin(mut r, ["b"], now_at(5), mut fx)? == "100"
+}
+
+test "refusals say what to do" {
+    let r = Registry.new("/logs", [])
+    let fx: Vec<Effect> = []
+    let id = begin(mut r, ["a"], now_at(0), mut fx)?
+    let gone = try r.view("nope")
+    assert gone is .Err(e) && "$e" == "job not found: nope"
+    let busy = try r.remove(id, mut fx)
+    assert busy is .Err(e) && "$e" == "cannot remove running job: $id (use 'stop' first)"
+    let blocked = try r.create([], "/w", "", false, now_at(1), 0, mut fx)
+    assert blocked is .Err(e) && "$e" == "empty command"
+}
