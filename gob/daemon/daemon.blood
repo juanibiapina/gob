@@ -39,7 +39,19 @@ pub linear struct Daemon {
 /// What a running daemon touches.
 pub bundle World = {
     std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll
-    std.sys.Signals, std.sys.Random, gob.procs.Procs, std.sys.Stdio
+    std.sys.Signals, std.sys.Random, gob.procs.Procs, std.sys.Stdio, Umask
+}
+
+pub shareable extern service Umask {
+    priv fn umask(mask: u32) -> u32 = "umask";
+}
+
+/// Listens at `path` for this user alone. `Unix.listen_with_mode` would do, but it first makes the
+/// socket under a name 14 characters longer, and macOS allows 103 in all.
+priv fn listen_privately(path: str) -> std.os.Fd needs { std.sys.Unix, Umask } fails { std.sys.IoError } {
+    let before = Umask.umask(0o177)
+    defer { let _ = Umask.umask(before) }
+    std.sys.Unix.listen(path, 128)?
 }
 
 /// Waits until no other daemon is alive and claims the place. `None` when one is serving.
@@ -126,7 +138,7 @@ priv fn open(paths: gob.paths.Paths, move log: Log) -> Daemon needs { World } fa
         // The pid file comes first: whoever can connect can also read it.
         std.sys.write_text(paths.pid_file(), "${std.sys.Process.pid()}")?
         if std.sys.Fs.exists(paths.socket())? { std.sys.Fs.remove(paths.socket())? }
-        let listener = std.sys.Unix.listen_with_mode(paths.socket(), 128, 0o600)?
+        let listener = listen_privately(paths.socket())?
         errdefer std.sys.Fs.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?
         let poller = std.sys.Poll.open()?
