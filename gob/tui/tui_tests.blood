@@ -31,9 +31,10 @@ test "a log grows the same whether it arrives whole or in pieces" {
         for _ in 0..t.pick(8) { text.push("${draw_line(mut t)}\n") }
         text.push(draw_line(mut t))
         let whole = LogPane {}
-        whole.fit(10, 5, t.bool())
+        let wraps = t.bool()
+        whole.fit(10, 5, wraps)
         let pieces = LogPane {}
-        pieces.fit(10, 5, whole.is_wrapping())
+        pieces.fit(10, 5, wraps)
         whole.append(text)
         let bytes: [u8] = text
         let from: u64 = 0
@@ -57,7 +58,7 @@ test "the cursor of a list is always on an item in view" {
         let l = List {}
         for _ in 0..20 {
             let len = t.pick(30)
-            match t.pick(4) { 0 => l.up(len), 1 => l.down(len), 2 => l.go(t.pick(40), len), _ => l.fit(t.pick(12), len) }
+            match t.pick(3) { 0 => l.go(l.cursor + 1, len), 1 => l.go(t.pick(40), len), _ => l.fit(t.pick(12), len) }
             if l.cursor > 0 && l.cursor >= len { return false }
             if l.cursor < l.top || l.cursor >= l.top + l.height { return false }
         }

@@ -59,7 +59,8 @@ pub fn show(paths: gob.paths.Paths) needs { World } fails { Trouble } {
     if gobfile is .Err(e) { state.say(".config/gobfile.toml: $e", true, ticks_ms()) }
     let ended = try run(client.clone(), move state, signals)
     stop_declared(client, declared, here)
-    signals.close() catch { std.sys.IoError { .. } => {} }
+    // Nothing waits for a signal any more.
+    let _ = try signals.close()
     if ended is .Err(e) { fail e }
 }
 

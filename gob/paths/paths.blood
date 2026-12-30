@@ -36,11 +36,8 @@ pub fn Paths.create(p: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
     for dir in [p.runtime.clone(), p.state.clone(), p.job_logs()] {
         if std.sys.Fs.exists(dir)? { continue }
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
-        try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
-            // Another gob made it in the meantime.
-            std.sys.IoError { kind: .Exists, .. } => {},
-            e => fail e,
-        }
+        // Another gob may make it in the meantime.
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && !(e.kind is .Exists) { fail e }
     }
 }
 

@@ -17,8 +17,5 @@ pub fn List.fit(mut l: List, height: u64, len: u64) {
     l.go(l.cursor, len)
 }
 
-pub fn List.up(mut l: List, len: u64) { l.go(l.cursor.saturating_sub(1), len) }
-pub fn List.down(mut l: List, len: u64) { l.go(l.cursor + 1, len) }
-
 /// The items in view.
 pub fn List.shown(l: List, len: u64) -> (u64, u64) { (std.num.min(l.top, len), std.num.min(l.top + l.height, len)) }

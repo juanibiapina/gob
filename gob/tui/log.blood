@@ -166,8 +166,6 @@ pub fn LogPane.append(mut p: LogPane, fresh: [u8]) {
     if from < bytes.len() { p.shows_pending = add_line(mut p, bytes[from..bytes.len()]) }
 }
 
-pub fn LogPane.is_wrapping(p: LogPane) -> bool { p.wrap_at is .Some(_) }
-
 pub fn LogPane.bottom(p: LogPane) -> u64 { p.rows.len().saturating_sub(p.height) }
 pub fn LogPane.is_at_bottom(p: LogPane) -> bool { p.top >= p.bottom() }
 
