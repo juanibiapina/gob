@@ -1,0 +1,11 @@
+/// Jobs and runs in SQLite, in the same file every earlier gob wrote.
+Package {
+    name: "gob.store"
+    deps: [
+        Dep { name: "gob.core", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Env, .Process]
+}

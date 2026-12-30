@@ -1,0 +1,255 @@
+namespace gob.store
+
+/// The open database.
+pub linear struct Store { priv db: bsqlite.Database, priv instance: str }
+
+/// What went wrong, and while doing what.
+pub struct Error { doing: str, cause: bsqlite.Error }
+
+impl Show for Error {
+    fn show(e: Self, mut out: str) { out.push("failed to ${e.doing}: ${bsqlite.error_text(e.cause)}") }
+}
+
+/// A run the last daemon left marked as running.
+@derive(Eq, Show)
+pub struct Orphan { pub run_id: str, pub pid: u32, pub started: gob.core.Stamp }
+
+priv fn error(doing: str, cause: bsqlite.Error) -> Error { Error { doing: doing.clone(), cause } }
+
+/// Opens the database at `path`, creating it or bringing it up to date. `instance` marks the runs
+/// this daemon starts.
+pub fn Store.open(path: str, instance: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = bsqlite.Database.open_rw(path) catch { cause => fail error("open database", cause) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    try {
+        let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON")?
+        migrate(mut db)?
+    } catch { cause => fail error("prepare database", cause) }
+    Store { db: move db, instance: instance.clone() }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, instance: _ } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn whole(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    match rows.cell(row, column) { .Some(cell) => cell.as_i64() ?? 0, .None => 0 }
+}
+
+priv fn count(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 { std.num.max(whole(rows, row, column), 0).to_u64() }
+
+priv fn text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    match rows.cell(row, column) { .Some(cell) => cell.as_str() ?? "", .None => "" }
+}
+
+priv fn is_null(rows: bsqlite.RowSet, row: u64, column: u64) -> bool {
+    match rows.cell(row, column) { .Some(cell) => cell.is_null(), .None => true }
+}
+
+priv fn stamp(rows: bsqlite.RowSet, row: u64, column: u64) -> gob.core.Stamp fails { bsqlite.Error } {
+    gob.core.Stamp.parse(text(rows, row, column)) catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+priv fn put_state(mut s: Store, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params(
+        "INSERT INTO daemon_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [.text(key), .text(value)],
+    )?
+}
+
+/// Whether the last daemon said goodbye. A database without a last daemon counts as clean.
+pub fn Store.was_clean_shutdown(mut s: Store) -> bool needs { std.sys.Fs } fails { Error } {
+    let rows = s.db.query("SELECT value FROM daemon_state WHERE key = 'shutdown_clean'") catch {
+        cause => fail error("read the last shutdown", cause),
+    }
+    rows.is_empty() || text(rows, 0, 0) == "true"
+}
+
+/// Records that this daemon is at work: until `mark_stopped`, ending means crashing.
+pub fn Store.mark_started(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    try {
+        put_state(mut s, "shutdown_clean", "false")?
+        put_state(mut s, "instance_id", s.instance.clone())?
+    } catch { cause => fail error("record the start", cause) }
+}
+
+pub fn Store.mark_stopped(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    put_state(mut s, "shutdown_clean", "true") catch { cause => fail error("record the shutdown", cause) }
+}
+
+pub fn Store.orphans(mut s: Store) -> Vec<Orphan> needs { std.sys.Fs } fails { Error } {
+    try {
+        let rows = s.db.query("SELECT id, pid, started_at FROM runs WHERE status = 'running'")?
+        let out: Vec<Orphan> = []
+        for i in 0..rows.len() {
+            out.push(Orphan { run_id: text(rows, i, 0), pid: count(rows, i, 1).to_u32(), started: stamp(rows, i, 2)? })
+        }
+        out
+    } catch { cause => fail error("find orphan runs", cause) }
+}
+
+/// Ends a run nobody saw end.
+pub fn Store.mark_lost(mut s: Store, run_id: str, now: gob.core.Stamp) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec_params(
+        "UPDATE runs SET status = 'stopped', stopped_at = ? WHERE id = ?", [.text(now.text()), .text(run_id)],
+    ) catch { cause => fail error("mark run $run_id as stopped", cause) }
+}
+
+/// Every job with its runs. Jobs recorded under a symlink move to the real directory first, and
+/// join the job already there for the same command, if any.
+pub fn Store.load(mut s: Store) -> Vec<gob.core.Job> needs { std.sys.Fs } fails { Error } {
+    try {
+        resolve_workdirs(mut s)?
+        load_jobs(mut s)?
+    } catch { cause => fail error("load jobs", cause) }
+}
+
+priv fn load_jobs(mut s: Store) -> Vec<gob.core.Job> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query("""
+SELECT id, command_json, workdir, description, blocked, next_run_seq, created_at, run_count, success_count,
+    failure_count, success_total_duration_ms, failure_total_duration_ms, min_duration_ms, max_duration_ms
+FROM jobs
+""")?
+    let jobs: Vec<gob.core.Job> = []
+    let place: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        let id = text(rows, i, 0)
+        place.insert(id.clone(), i)
+        jobs.push(gob.core.Job {
+            id, command: std.json.decode<Vec<str>>(text(rows, i, 1)) catch { _ => fail .Corrupt }, workdir: text(rows, i, 2)
+            description: text(rows, i, 3), blocked: whole(rows, i, 4) != 0, next_seq: count(rows, i, 5), created: stamp(rows, i, 6)?
+            stats: gob.core.Stats {
+                runs: count(rows, i, 7), successes: count(rows, i, 8), failures: count(rows, i, 9), success_ms: count(rows, i, 10)
+                failure_ms: count(rows, i, 11), min_ms: count(rows, i, 12), max_ms: count(rows, i, 13)
+            }
+        })
+    }
+    let runs = s.db.query("""
+SELECT id, job_id, pid, exit_code, stdout_path, stderr_path, started_at, stopped_at, interrupted FROM runs
+""")?
+    for i in 0..runs.len() {
+        let .Some(at) = place.get_cloned(text(runs, i, 1)) else { continue }
+        let started = stamp(runs, i, 6)?
+        jobs[at].history.push(gob.core.EndedRun {
+            info: gob.core.RunInfo {
+                id: text(runs, i, 0), pid: count(runs, i, 2).to_u32(), stdout_path: text(runs, i, 4)
+                stderr_path: text(runs, i, 5), started
+            }
+            ended: if is_null(runs, i, 7) { started } else { stamp(runs, i, 7)? }
+            exit: if is_null(runs, i, 3) { .Killed } else { .Code((count(runs, i, 3) & 0xFF).to_u8()) }
+            ending: if is_null(runs, i, 8) { .Unrecorded } else if whole(runs, i, 8) != 0 { .Interrupted } else { .Natural }
+        })
+    }
+    for i in 0..jobs.len() {
+        jobs[i].history.sort_by { a, b =>
+            if a.info.started.unix_ms == b.info.started.unix_ms { a.info.id.cmp(b.info.id) } else { a.info.started.unix_ms.cmp(b.info.started.unix_ms) }
+        }
+    }
+    jobs
+}
+
+priv fn resolve_workdirs(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query("SELECT id, workdir, command_signature FROM jobs")?
+    s.db.transaction { mut db =>
+        for i in 0..rows.len() {
+            let id = text(rows, i, 0)
+            let old = text(rows, i, 1)
+            // A directory that is gone keeps the name it had.
+            let real = std.sys.Fs.resolve(old) catch { std.sys.IoError { .. } => continue }
+            if real == old || !(std.sys.Fs.exists(real) ?? false) { continue }
+            let twin = db.query_params(
+                "SELECT id FROM jobs WHERE command_signature = ? AND workdir = ?", [.text(text(rows, i, 2)), .text(real)],
+            )?
+            if twin.is_empty() {
+                let _ = db.exec_params("UPDATE jobs SET workdir = ? WHERE id = ?", [.text(real), .text(id)])?
+            } else {
+                merge(mut db, id, text(twin, 0, 0))?
+            }
+        }
+    }?
+}
+
+/// Moves the runs and totals of job `from` into `into` and deletes it.
+priv fn merge(mut db: bsqlite.Database, from: str, into: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("""
+UPDATE jobs SET
+    (run_count, success_count, failure_count, success_total_duration_ms, failure_total_duration_ms,
+        min_duration_ms, max_duration_ms, blocked) = (
+        SELECT SUM(run_count), SUM(success_count), SUM(failure_count), SUM(success_total_duration_ms),
+            SUM(failure_total_duration_ms), MIN(min_duration_ms), MAX(max_duration_ms), MAX(blocked)
+        FROM jobs WHERE id IN (?1, ?2)
+    ),
+    description = COALESCE(description, (SELECT description FROM jobs WHERE id = ?1))
+WHERE id = ?2
+""", [.text(from), .text(into)])?
+    // Deleting a job deletes its runs, so they move first.
+    let _ = db.exec_params("UPDATE runs SET job_id = ? WHERE job_id = ?", [.text(into), .text(from)])?
+    let _ = db.exec_params("DELETE FROM jobs WHERE id = ?", [.text(from)])?
+}
+
+/// Zero durations and empty descriptions are stored as NULL.
+priv fn or_null(n: u64) -> bsqlite.OwnedVal { if n == 0 { .Null } else { .Int(n.to_i64()) } }
+
+/// Carries out what `effect` asks of the database, reading rows from `jobs`. Effects meant for
+/// others are left alone.
+pub fn Store.apply(mut s: Store, jobs: gob.core.Registry, effect: gob.core.Effect) needs { std.sys.Fs } fails { Error } {
+    try {
+        match effect {
+            .InsertJob(id) => if jobs.find(id) is .Some(job) { insert_job(mut s, job)? },
+            .UpdateJob(id) => if jobs.find(id) is .Some(job) { update_job(mut s, job)? },
+            .DeleteJob(id) => { let _ = s.db.exec_params("DELETE FROM jobs WHERE id = ?", [.text(id)])? },
+            .InsertRun { job_id } => if jobs.find(job_id) is .Some(job) {
+                if job.active is .Some(run) { insert_run(mut s, job_id, run)? }
+            },
+            .FinishRun { job_id, run_id } => if jobs.find(job_id) is .Some(job) {
+                for run in job.history { if run.info.id == run_id { finish_run(mut s, run)? } }
+            },
+            .DeleteRun(id) => { let _ = s.db.exec_params("DELETE FROM runs WHERE id = ?", [.text(id)])? },
+            .RemoveLogs { .. } | .Publish(_) => {},
+        }
+    } catch { cause => fail error("save a change", cause) }
+}
+
+priv fn insert_job(mut s: Store, job: gob.core.Job) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params(
+        "INSERT INTO jobs (id, command_json, command_signature, workdir, created_at) VALUES (?, ?, ?, ?, ?)",
+        [.text(job.id), .text(std.json.encode(job.command)), .text(gob.core.signature(job.command)), .text(job.workdir), .text(job.created.text())],
+    )?
+    update_job(mut s, job)?
+}
+
+priv fn update_job(mut s: Store, job: gob.core.Job) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = job.stats
+    let _ = s.db.exec_params("""
+UPDATE jobs SET next_run_seq = ?, run_count = ?, success_count = ?, failure_count = ?, success_total_duration_ms = ?,
+    failure_total_duration_ms = ?, min_duration_ms = ?, max_duration_ms = ?, description = ?, blocked = ?
+WHERE id = ?
+""", [
+        .Int(job.next_seq.to_i64()), .Int(t.runs.to_i64()), .Int(t.successes.to_i64()), .Int(t.failures.to_i64()),
+        .Int(t.success_ms.to_i64()), .Int(t.failure_ms.to_i64()), or_null(t.min_ms), or_null(t.max_ms),
+        if job.description.is_empty() { .Null } else { .text(job.description) }, .bool(job.blocked), .text(job.id),
+    ])?
+}
+
+priv fn insert_run(mut s: Store, job_id: str, run: gob.core.ActiveRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params("""
+INSERT INTO runs (id, job_id, pid, status, stdout_path, stderr_path, started_at, daemon_instance_id, interrupted)
+VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0)
+""", [
+        .text(run.info.id), .text(job_id), .Int(run.info.pid.to_i64()), .text(run.info.stdout_path), .text(run.info.stderr_path),
+        .text(run.info.started.text()), .text(s.instance),
+    ])?
+}
+
+priv fn finish_run(mut s: Store, run: gob.core.EndedRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exit: bsqlite.OwnedVal = match run.exit { .Code(code) => .Int(code.to_i64()), .Killed => .Null }
+    let interrupted: bsqlite.OwnedVal = match run.ending {
+        .Natural => .bool(false), .Interrupted => .bool(true), .Unrecorded => .Null,
+    }
+    let _ = s.db.exec_params(
+        "UPDATE runs SET status = 'stopped', exit_code = ?, stopped_at = ?, interrupted = ? WHERE id = ?",
+        [exit, .text(run.ended.text()), interrupted, .text(run.info.id)],
+    )?
+}

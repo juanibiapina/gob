@@ -1,0 +1,90 @@
+namespace gob.store
+
+priv fn at(ms: i64) -> gob.core.Stamp { gob.core.Stamp { unix_ms: 1_790_000_000_000 + ms, offset_s: 3_600 } }
+
+/// Applies database effects at once, as the daemon does.
+priv fn save(mut s: Store, r: gob.core.Registry, mut fx: Vec<gob.core.Effect>) needs { std.sys.Fs } fails { Error } {
+    for e in fx { s.apply(r, e)? }
+    fx.clear()
+}
+
+/// A daemon's day: two commands, one with awkward text, run and ended in different ways.
+priv fn one_day(path: str, workdir: str) -> gob.core.Registry
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { Error, gob.core.Refusal, NotFound }
+{
+    let s = Store.open(path, "one")?
+    defer s.close()
+    if !s.was_clean_shutdown()? { fail NotFound {} }
+    s.mark_started()?
+    let r = gob.core.Registry.new("/logs", s.load()?)
+    let fx: Vec<gob.core.Effect> = []
+    for (word, exit) in [("it's \"quoted\" \u{e9}", gob.core.Exit.Code(0)), ("b", gob.core.Exit.Killed)] {
+        let added = r.add(["echo", word.clone()], workdir, "about $word", false, at(0), 7, mut fx)?
+        let .Start(launch) = move added else { fail NotFound {} }
+        let id = r.launched(move launch, 99, at(5), mut fx)?
+        save(mut s, r, mut fx)?
+        let _ = r.advance("$id-1", .Exited(exit), at(1_234), mut fx)
+        save(mut s, r, mut fx)?
+    }
+    r
+}
+
+test "what a daemon saved is what the next one loads" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("gob-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("state.db")?
+        let r = one_day(path, dir.path())?
+        let again = Store.open(path, "two")?
+        defer again.close()
+        assert !again.was_clean_shutdown()?
+        let loaded = gob.core.Registry.new("/logs", again.load()?)
+        assert loaded.list("") == r.list("")
+        assert loaded.len() == 2
+    }
+}
+
+test "a run left running is found and closed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("gob-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = Store.open(dir.join("state.db")?, "one")?
+        defer s.close()
+        let r = gob.core.Registry.new("/logs", [])
+        let fx: Vec<gob.core.Effect> = []
+        let .Start(launch) = r.add(["sleep"], dir.path(), "", false, at(0), 7, mut fx)? else { fail NotFound {} }
+        let id = r.launched(move launch, 99, at(5), mut fx)?
+        save(mut s, r, mut fx)?
+        assert s.orphans()? == [Orphan { run_id: "$id-1", pid: 99, started: at(5) }]
+        s.mark_lost("$id-1", at(50))?
+        assert s.orphans()?.len() == 0
+        assert s.load()?[0].history[0].exit == .Killed
+    }
+}
+
+test "jobs reached through a symlink join the job at the real path" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("gob-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let real = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$real/work")?
+        std.sys.Fs.symlink("$real/work", "$real/link")?
+        let s = Store.open("$real/state.db", "one")?
+        defer s.close()
+        let r = gob.core.Registry.new("/logs", [])
+        let fx: Vec<gob.core.Effect> = []
+        for workdir in ["$real/work", "$real/link"] {
+            let .Start(launch) = r.add(["make"], workdir, "", false, at(0), 7, mut fx)? else { fail NotFound {} }
+            let id = r.launched(move launch, 99, at(5), mut fx)?
+            save(mut s, r, mut fx)?
+            let _ = r.advance("$id-1", .Exited(.Code(0)), at(105), mut fx)
+            save(mut s, r, mut fx)?
+        }
+        let jobs = s.load()?
+        assert jobs.len() == 1
+        assert jobs[0].workdir == "$real/work"
+        assert jobs[0].history.len() == 2
+        assert jobs[0].stats.runs == 2 && jobs[0].stats.success_ms == 200
+    }
+}
