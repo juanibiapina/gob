@@ -44,6 +44,9 @@ test "the real machine reports a socket we listen on" {
     }
 }
 
+/// The kernel tells nobody when a process has started its children, so the test has to look.
+priv fn look_again_soon() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(2)) }
+
 test "a real tree is found, ended and noticed" {
     provide { std.sys.Host, Machine } {
         let cmd = std.sys.command("/bin/sh")
@@ -57,7 +60,7 @@ test "a real tree is found, ended and noticed" {
         for _ in 0..200 {
             size = tree_of(Procs.table() ?? [], pid).len()
             if size == 3 { break }
-            std.sys.Clock.sleep(std.time.millis(5))
+            look_again_soon()
         }
         let leads = Procs.find(pid) is .Some(p) && p.group == pid
         let watch = Procs.watch_exit(pid)
@@ -65,7 +68,7 @@ test "a real tree is found, ended and noticed" {
         if move watch is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
         let t = Takedown.of_child(pid, false, 0)
         while (Procs.find(pid) ?? Proc { pid, parent: 0, group: 0, started_us: 0, zombie: true }).zombie == false {
-            std.sys.Clock.sleep(std.time.millis(1))
+            look_again_soon()
         }
         t.before_collecting()
         let exit = std.sys.IoChild.wait(move child)?
@@ -73,7 +76,7 @@ test "a real tree is found, ended and noticed" {
         for _ in 0..200 {
             verdict = t.look(0)
             if verdict is .Gone { break }
-            std.sys.Clock.sleep(std.time.millis(5))
+            look_again_soon()
         }
         assert size == 3
         assert leads

@@ -83,6 +83,11 @@ priv fn log_size(path: str) -> u64 needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.len, .None => 0 }
 }
 
+priv fn let_go(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    // Nothing waits for a signal any more.
+    let _ = try w.close()
+}
+
 /// Rings when a process ends or a signal comes, so that neither has to wait for the next look.
 priv linear struct Bell { poller: Option<std.sys.Poller>, exit: Option<std.os.Fd> }
 
@@ -124,7 +129,7 @@ pub fn watch(job: gob.core.JobView, show: bool) -> Watched
     fails { Failure }
 {
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Failure { why: "$e" } }
-    defer signals.close() catch { std.sys.IoError { .. } => {} }
+    defer let_go(move signals)
     let bell = Bell.open(signals, job.pid)
     defer bell.close()
     let follower = Follower.new()

@@ -30,8 +30,6 @@ pub fn signature(command: [str]) -> str {
     std.enc.hex_32(hash.finish())
 }
 
-pub fn Job.command_text(j: Job) -> str { std.text.join(j.command, " ") }
-
 /// The run a stopped or running job was last seen in.
 pub fn Job.latest(j: Job) -> Option<RunInfo> {
     if j.active is .Some(run) { return .Some(run.info.clone()) }
