@@ -1,0 +1,233 @@
+namespace gob.core
+
+/// What a client may ask of the daemon. A request that arrives decoded is complete: missing or
+/// empty fields were already refused.
+@derive(Eq, Show)
+pub enum Request {
+    Ping
+    Version
+    Shutdown
+    StopAll
+    List { workdir: str }
+    Subscribe { workdir: str }
+    Add { command: Vec<str>, workdir: str, description: str, blocked: bool, env: Vec<str> }
+    Create { command: Vec<str>, workdir: str, description: str, blocked: bool }
+    Start { job_id: str, env: Vec<str> }
+    Restart { job_id: str, env: Vec<str> }
+    /// Answers once the job has stopped.
+    Stop { job_id: str, force: bool }
+    /// Answers as soon as the stop has begun.
+    StopRequest { job_id: str, force: bool }
+    Signal { job_id: str, signal: i32 }
+    Remove { job_id: str }
+    RemoveRun { run_id: str }
+    GetJob { job_id: str }
+    Stats { job_id: str }
+    Runs { job_id: str }
+    JobPorts { job_id: str }
+    AllPorts { workdir: str }
+}
+
+/// Why a message is not a request.
+@derive(Eq)
+pub enum BadRequest {
+    NotJson(str)
+    Unknown(str)
+    Missing(str)
+}
+
+impl Show for BadRequest {
+    fn show(b: Self, mut out: str) {
+        match b {
+            .NotJson(why) => out.push("invalid request: $why"),
+            .Unknown(kind) => out.push("unknown request type: $kind"),
+            .Missing(field) => out.push("missing $field"),
+        }
+    }
+}
+
+/// The JSON of a request: `{"type": "add", "payload": {..}}`.
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(rename: "type")
+    kind: str
+    payload: Payload = Payload {}
+}
+
+@derive(std.Json)
+priv struct Payload {
+    @std.Json(omit_empty: true)
+    workdir: Option<str> = .None
+    @std.Json(omit_empty: true)
+    command: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    blocked: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    env: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    job_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    run_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    force: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    signal: Option<i32> = .None
+}
+
+priv fn required(field: Option<str>, name: str) -> str fails { BadRequest } {
+    match field {
+        .Some(text) => if text.is_empty() { fail .Missing(name.clone()) } else { text.clone() },
+        .None => fail .Missing(name.clone()),
+    }
+}
+
+pub fn Request.decode(line: str) -> Request fails { BadRequest } {
+    let e: Envelope = std.json.decode<Envelope>(line) catch { bad => fail .NotJson("$bad") }
+    let Envelope { kind, payload } = move e
+    let Payload { workdir, command, description, blocked, env, job_id, run_id, force, signal } = move payload
+    let directory = workdir.clone().unwrap_or("")
+    let env = env.unwrap_or([])
+    let force = force ?? false
+    match kind {
+        "ping" => .Ping,
+        "version" => .Version,
+        "shutdown" => .Shutdown,
+        "stop_all" => .StopAll,
+        "list" => .List { workdir: directory },
+        "subscribe" => .Subscribe { workdir: directory },
+        "add" | "create" => {
+            let .Some(command) = command else { fail .Missing("command") }
+            let workdir = required(workdir, "workdir")?
+            let description = description.unwrap_or("")
+            let blocked = blocked ?? false
+            if kind == "add" {
+                .Add { command, workdir, description, blocked, env }
+            } else {
+                .Create { command, workdir, description, blocked }
+            }
+        },
+        "start" => .Start { job_id: required(job_id, "job_id")?, env },
+        "restart" => .Restart { job_id: required(job_id, "job_id")?, env },
+        "stop" => .Stop { job_id: required(job_id, "job_id")?, force },
+        "stop_request" => .StopRequest { job_id: required(job_id, "job_id")?, force },
+        "signal" => {
+            let job_id = required(job_id, "job_id")?
+            .Signal { job_id, signal: signal ?? fail .Missing("signal") }
+        },
+        "remove" => .Remove { job_id: required(job_id, "job_id")? },
+        "remove_run" => .RemoveRun { run_id: required(run_id, "run_id")? },
+        "get_job" => .GetJob { job_id: required(job_id, "job_id")? },
+        "stats" => .Stats { job_id: required(job_id, "job_id")? },
+        "runs" => .Runs { job_id: required(job_id, "job_id")? },
+        "ports" => {
+            let job_id = job_id.unwrap_or("")
+            if job_id.is_empty() { .AllPorts { workdir: directory } } else { .JobPorts { job_id } }
+        },
+        _ => fail .Unknown(kind.clone()),
+    }
+}
+
+priv fn some_text(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+/// One line of JSON, without its newline.
+pub fn Request.encode(r: Request) -> str {
+    let (kind, payload): (str, Payload) = match r {
+        .Ping => ("ping", Payload {}),
+        .Version => ("version", Payload {}),
+        .Shutdown => ("shutdown", Payload {}),
+        .StopAll => ("stop_all", Payload {}),
+        .List { workdir } => ("list", Payload { workdir: some_text(workdir) }),
+        .Subscribe { workdir } => ("subscribe", Payload { workdir: some_text(workdir) }),
+        .Add { command, workdir, description, blocked, env } => ("add", Payload {
+            command: .Some(command.clone()), workdir: .Some(workdir.clone()), description: some_text(description)
+            blocked: .Some(blocked), env: .Some(env.clone())
+        }),
+        .Create { command, workdir, description, blocked } => ("create", Payload {
+            command: .Some(command.clone()), workdir: .Some(workdir.clone()), description: some_text(description)
+            blocked: .Some(blocked)
+        }),
+        .Start { job_id, env } => ("start", Payload { job_id: .Some(job_id.clone()), env: .Some(env.clone()) }),
+        .Restart { job_id, env } => ("restart", Payload { job_id: .Some(job_id.clone()), env: .Some(env.clone()) }),
+        .Stop { job_id, force } => ("stop", Payload { job_id: .Some(job_id.clone()), force: .Some(force) }),
+        .StopRequest { job_id, force } => ("stop_request", Payload { job_id: .Some(job_id.clone()), force: .Some(force) }),
+        .Signal { job_id, signal } => ("signal", Payload { job_id: .Some(job_id.clone()), signal: .Some(signal) }),
+        .Remove { job_id } => ("remove", Payload { job_id: .Some(job_id.clone()) }),
+        .RemoveRun { run_id } => ("remove_run", Payload { run_id: .Some(run_id.clone()) }),
+        .GetJob { job_id } => ("get_job", Payload { job_id: .Some(job_id.clone()) }),
+        .Stats { job_id } => ("stats", Payload { job_id: .Some(job_id.clone()) }),
+        .Runs { job_id } => ("runs", Payload { job_id: .Some(job_id.clone()) }),
+        .JobPorts { job_id } => ("ports", Payload { job_id: .Some(job_id.clone()) }),
+        .AllPorts { workdir } => ("ports", Payload { workdir: some_text(workdir) }),
+    }
+    std.json.encode(Envelope { kind, payload })
+}
+
+/// The sockets of one job.
+@derive(Eq, Show, std.Json)
+pub struct JobPorts {
+    pub job_id: str
+    pub pid: u32 = 0
+    pub ports: Vec<Port> = []
+    /// `stopped` when there is no process to look at, else empty.
+    @std.Json(omit_empty: true)
+    pub status: str = ""
+    @std.Json(omit_empty: true)
+    pub message: str = ""
+}
+
+/// Everything an answer may carry; each request fills in its own few.
+@derive(Eq, Show, std.Json)
+pub struct Data {
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub version: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub action: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub job: Option<JobView> = .None
+    @std.Json(omit_empty: true)
+    pub jobs: Option<Vec<JobView>> = .None
+    @std.Json(omit_empty: true)
+    pub runs: Option<Vec<RunView>> = .None
+    /// One `JobPorts` for a job, a list of them for a directory.
+    @std.Json(raw, omit_empty: true)
+    pub ports: str = ""
+    @std.Json(omit_empty: true)
+    pub job_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub run_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub pid: Option<u32> = .None
+    @std.Json(omit_empty: true)
+    pub force: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub signal: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub status: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub stopped: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct Answer {
+    success: bool
+    @std.Json(omit_empty: true)
+    error: str = ""
+    data: Data = Data {}
+}
+
+/// What the daemon says back: what was asked for, or why not.
+pub fn encode_answer(answer: Result<Data, str>) -> str {
+    match answer {
+        .Ok(data) => std.json.encode(Answer { success: true, data: data.clone() }),
+        .Err(error) => std.json.encode(Answer { success: false, error: error.clone() }),
+    }
+}
+
+pub fn decode_answer(line: str) -> Result<Data, str> fails { std.json.Bad } {
+    let a: Answer = std.json.decode<Answer>(line)?
+    if a.success { .Ok(a.data) } else { .Err(a.error) }
+}

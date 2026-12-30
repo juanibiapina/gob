@@ -1,0 +1,127 @@
+namespace gob.core
+
+/// How a process ended.
+@derive(Copy, Eq, Show)
+pub enum Exit {
+    Code(u8)
+    /// Killed by a signal, or lost with the daemon that was watching it.
+    Killed
+}
+
+/// Who ended a run.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// The process finished on its own.
+    Natural
+    /// gob stopped or signalled it.
+    Interrupted
+    /// Written by a gob that did not record this.
+    Unrecorded
+}
+
+/// A socket a run listens on.
+@derive(Eq, Show, std.Json)
+pub struct Port {
+    pub port: u16
+    pub protocol: str
+    pub pid: u32
+    pub address: str
+}
+
+/// What stays the same from the start of a run to its end.
+@derive(Eq, Show)
+pub struct RunInfo {
+    pub id: str
+    pub pid: u32
+    pub stdout_path: str
+    pub stderr_path: str
+    pub started: Stamp
+}
+
+/// Where a live run is. A stop is finished only when the process has been reaped and nothing it
+/// started is left, and those two arrive in either order; `reaped` holds the first of them.
+@derive(Eq, Show)
+pub enum Phase {
+    Running { signalled: bool }
+    Stopping { reaped: Option<Exit> }
+    StopFailed { reaped: Option<Exit>, error: str }
+}
+
+/// Something that happens to a live run.
+@derive(Eq, Show)
+pub enum RunInput {
+    /// Someone sent it a signal through gob.
+    Signalled
+    /// Someone asked for it to stop.
+    StopAsked
+    /// Its process was reaped.
+    Exited(Exit)
+    /// Nothing it started is running any more.
+    TreeGone
+    /// Something survived the stop.
+    TreeSurvived(str)
+}
+
+/// What an input makes of a live run.
+@derive(Eq, Show)
+pub enum RunStep {
+    Live(Phase)
+    Over { exit: Exit, ending: Ending }
+    /// The input means nothing here; the run stays as it is.
+    Refused
+}
+
+/// The whole life of a run after its start. Total: every phase answers every input.
+pub fn Phase.step(phase: Phase, input: RunInput) -> RunStep {
+    match phase {
+        .Running { signalled } => match input {
+            .Signalled => .Live(.Running { signalled: true }),
+            .StopAsked => .Live(.Stopping { reaped: .None }),
+            .Exited(exit) => .Over { exit, ending: if signalled { .Interrupted } else { .Natural } },
+            .TreeGone | .TreeSurvived(_) => .Refused,
+        },
+        .Stopping { reaped } => match input {
+            .Signalled | .StopAsked => .Live(.Stopping { reaped }),
+            .Exited(exit) => if reaped is .None { .Live(.Stopping { reaped: .Some(exit) }) } else { .Refused },
+            .TreeGone => finish(reaped),
+            .TreeSurvived(error) => .Live(.StopFailed { reaped, error: error.clone() }),
+        },
+        .StopFailed { reaped, error } => match input {
+            .Signalled => .Live(.StopFailed { reaped, error: error.clone() }),
+            .StopAsked => .Live(.Stopping { reaped }),
+            .Exited(exit) => if reaped is .None {
+                .Live(.StopFailed { reaped: .Some(exit), error: error.clone() })
+            } else {
+                .Refused
+            },
+            .TreeGone => finish(reaped),
+            .TreeSurvived(_) => .Refused,
+        },
+    }
+}
+
+priv fn finish(reaped: Option<Exit>) -> RunStep {
+    match reaped {
+        .Some(exit) => .Over { exit, ending: .Interrupted },
+        .None => .Refused,
+    }
+}
+
+/// A run whose process is, or may still be, alive.
+@derive(Eq, Show)
+pub struct ActiveRun {
+    pub info: RunInfo
+    pub phase: Phase = .Running { signalled: false }
+    pub ports: Vec<Port> = []
+}
+
+/// A run that is over.
+@derive(Eq, Show)
+pub struct EndedRun {
+    pub info: RunInfo
+    pub ended: Stamp
+    pub exit: Exit
+    pub ending: Ending
+}
+
+pub fn EndedRun.duration_ms(r: EndedRun) -> u64 { r.info.started.until(r.ended) }

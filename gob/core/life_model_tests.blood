@@ -1,0 +1,155 @@
+/// The life of a run against every order its process, its children and the user can act in.
+/// The model holds what is true in the kernel beside what gob believes, and `Phase.step` itself
+/// is the code under check.
+namespace gob.core.life_model_tests
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Belief { Running, Signalled, Stopping, StoppingReaped, Failed, FailedReaped, OverNatural, OverInterrupted, Confused }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct World {
+    priv belief: Belief
+    /// The process itself is alive.
+    priv alive: bool
+    /// It left a child behind that is alive.
+    priv child: bool
+    /// Its exit was collected.
+    priv reaped: bool
+    /// The user asked for a stop at some point.
+    priv asked: bool
+    priv signalled: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Act { AskStop, SendSignal, Die, ChildDies, Reap, SeeTreeGone, GiveUp, Rest }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Law { Die, ChildDies, Reap, SeeTreeGone }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Pred { StopAsked, Over }
+
+@derive(Copy, Eq)
+priv enum Bug { None, EndsOnExit, ForgetsWhoEndedIt, StuckAfterFailure }
+
+@derive(Copy)
+priv struct Life { priv bug: Bug }
+
+priv const EXIT: gob.core.Exit = .Code(0)
+
+priv fn phase_of(b: Belief) -> Option<gob.core.Phase> {
+    match b {
+        .Running => .Some(.Running { signalled: false }),
+        .Signalled => .Some(.Running { signalled: true }),
+        .Stopping => .Some(.Stopping { reaped: .None }),
+        .StoppingReaped => .Some(.Stopping { reaped: .Some(EXIT) }),
+        .Failed => .Some(.StopFailed { reaped: .None, error: "x" }),
+        .FailedReaped => .Some(.StopFailed { reaped: .Some(EXIT), error: "x" }),
+        .OverNatural | .OverInterrupted | .Confused => .None,
+    }
+}
+
+priv fn belief_of(step: gob.core.RunStep) -> Belief {
+    match step {
+        .Live(phase) => match phase {
+            .Running { signalled } => if signalled { .Signalled } else { .Running },
+            .Stopping { reaped } => if reaped is .None { .Stopping } else { .StoppingReaped },
+            .StopFailed { reaped, .. } => if reaped is .None { .Failed } else { .FailedReaped },
+        },
+        .Over { ending, .. } => if ending is .Interrupted { .OverInterrupted } else { .OverNatural },
+        // Only inputs that can really happen are offered, so none may be refused.
+        .Refused => .Confused,
+    }
+}
+
+priv fn over(b: Belief) -> bool { b is .OverNatural | .OverInterrupted }
+
+/// What gob makes of an input, with the planted bug if there is one.
+priv fn believe(m: Life, w: World, input: gob.core.RunInput) -> Belief {
+    if m.bug is .EndsOnExit && w.belief is .Stopping && input is .Exited(_) { return .OverInterrupted }
+    if m.bug is .ForgetsWhoEndedIt && w.belief is .Signalled && input is .Exited(_) { return .OverNatural }
+    if m.bug is .StuckAfterFailure && w.belief is .FailedReaped && input is .TreeGone { return .Confused }
+    match phase_of(w.belief) { .Some(phase) => belief_of(phase.step(input)), .None => .Confused }
+}
+
+impl verify.Model<World, Act> for Life {
+    fn init(_m: Self, mut out: Vec<World>) {
+        for child in [false, true] {
+            out.push(World { belief: .Running, alive: true, child, reaped: false, asked: false, signalled: false })
+        }
+    }
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if w.alive { out.push(.Die) }
+        if w.child { out.push(.ChildDies) }
+        if !w.alive && !w.reaped { out.push(.Reap) }
+        if over(w.belief) || w.belief is .Confused {
+            out.push(.Rest)
+            return
+        }
+        out.push(.AskStop)
+        out.push(.SendSignal)
+        let stopping = !(w.belief is .Running | .Signalled)
+        if stopping && w.reaped && !w.child { out.push(.SeeTreeGone) }
+        if w.belief is .Stopping | .StoppingReaped { if w.alive || w.child { out.push(.GiveUp) } }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let n = w
+        match a {
+            .Die => n.alive = false,
+            .ChildDies => n.child = false,
+            .Rest => {},
+            .Reap => { n.reaped = true; n.belief = believe(m, w, .Exited(EXIT)) },
+            .AskStop => { n.asked = true; n.belief = believe(m, w, .StopAsked) },
+            .SendSignal => { n.signalled = true; n.belief = believe(m, w, .Signalled) },
+            .SeeTreeGone => n.belief = believe(m, w, .TreeGone),
+            .GiveUp => n.belief = believe(m, w, .TreeSurvived("x")),
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.belief is .Confused { broken.push(verify.FailureId.invariant("step", verify.FailureKind.Custom("refused"))) }
+        if !over(w.belief) { return }
+        if !w.reaped { broken.push(verify.FailureId.invariant("over", verify.FailureKind.Custom("before-reaped"))) }
+        if w.asked && w.child { broken.push(verify.FailureId.invariant("over", verify.FailureKind.Custom("child-left-after-stop"))) }
+        if (w.belief is .OverInterrupted) != (w.asked || w.signalled) {
+            broken.push(verify.FailureId.invariant("over", verify.FailureKind.Custom("wrong-ending")))
+        }
+    }
+}
+
+impl verify.Temporal<World, Act, Pred, Law> for Life {
+    fn holds(_m: Self, p: Pred, w: World) -> bool { match p { .StopAsked => w.asked, .Over => over(w.belief) } }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Die => .Some(.Die), .ChildDies => .Some(.ChildDies), .Reap => .Some(.Reap),
+            .SeeTreeGone => .Some(.SeeTreeGone), .AskStop | .SendSignal | .GiveUp | .Rest => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Die => 0, .ChildDies => 1, .Reap => 2, .SeeTreeGone => 3 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.LeadsTo { trigger: .StopAsked, response: .Over })
+        fair.push(.Weak { law: .Die }); fair.push(.Weak { law: .ChildDies })
+        fair.push(.Weak { law: .Reap }); fair.push(.Weak { law: .SeeTreeGone })
+    }
+}
+
+priv fn life(bug: Bug) -> verify.Spec<Life, World, Act, verify.Exact<Life, World>> {
+    verify.spec<Life, World, Act>(Life { bug })
+}
+
+test "a run is over only once everything it started is, and says who ended it" {
+    let spec = life(.None)
+    let space = spec.explore(.{ name: "run_life", deadlock: true })
+    spec.liveness(space, .{ name: "run_life" })
+}
+
+test "the model notices a run that ends too early, blames the wrong party or never ends" {
+    let early = life(.EndsOnExit).try_explore(.{ name: "run_life" }).verdict
+    let blame = life(.ForgetsWhoEndedIt).try_explore(.{ name: "run_life" }).verdict
+    let stuck = life(.StuckAfterFailure).try_explore(.{ name: "run_life" }).verdict
+    verify.assert_all_break([
+        verify.breaks("ends on exit", early, .{}),
+        verify.breaks("forgets who ended it", blame, .{}),
+        verify.breaks("stuck after a failed stop", stuck, .{}),
+    ])
+}
