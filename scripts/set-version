@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Writes the version a release is built with. Usage: scripts/set-version 1.2.3
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+file=gob/core/version.blood
+sed "s/^pub const VERSION: str = .*/pub const VERSION: str = \"$1\"/" "$file" >"$file.new"
+mv "$file.new" "$file"
+grep -q "\"$1\"" "$file"

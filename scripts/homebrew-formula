@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Prints the Homebrew formula for a release from its checksums file.
+# Usage: scripts/homebrew-formula VERSION checksums.txt
+set -euo pipefail
+
+version=$1 checksums=$2
+sum() { awk -v name="gob_${version}_$1.tar.gz" '$2 == name { print $1; found = 1 } END { exit !found }' "$checksums"; }
+source_of() {
+  cat <<EOF
+      url "https://github.com/juanibiapina/gob/releases/download/v$version/gob_${version}_$1.tar.gz"
+      sha256 "$(sum "$1")"
+EOF
+}
+
+cat <<EOF
+# typed: false
+# frozen_string_literal: true
+
+# Written by scripts/homebrew-formula in juanibiapina/gob. DO NOT EDIT.
+class Gob < Formula
+  desc "Background job management for HUMANs and AGENTs"
+  homepage "https://github.com/juanibiapina/gob"
+  version "$version"
+  license "MIT"
+
+  on_macos do
+    depends_on macos: :sequoia
+    on_intel do
+$(source_of darwin_amd64)
+    end
+    on_arm do
+$(source_of darwin_arm64)
+    end
+  end
+
+  on_linux do
+    on_intel do
+$(source_of linux_amd64)
+    end
+    on_arm do
+$(source_of linux_arm64)
+    end
+  end
+
+  def install
+    bin.install "gob"
+    bash_completion.install "completions/gob.bash" => "gob"
+    zsh_completion.install "completions/gob.zsh" => "_gob"
+    fish_completion.install "completions/gob.fish"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/gob --version")
+  end
+end
+EOF
