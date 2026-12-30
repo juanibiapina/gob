@@ -1,0 +1,58 @@
+namespace gob.gobfile
+
+/// What opening the project does with a job. Blocked wins over autostart.
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    Manual
+    Autostart
+    /// Never started, by anyone.
+    Blocked
+}
+
+@derive(Eq, Show)
+pub struct Entry { pub command: str, pub description: str = "", pub policy: Policy = .Manual }
+
+pub struct Error { why: str }
+
+impl Show for Error { fn show(e: Self, mut out: str) { out.push(e.why) } }
+
+/// The words of the command, split on blanks.
+pub fn Entry.words(e: Entry) -> Vec<str> { split_words(e.command) }
+
+pub fn split_words(text: str) -> Vec<str> {
+    let spaced = text.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    [w.clone() for w in spaced.split(" ") if !w.is_empty()]
+}
+
+pub fn parse(text: str) -> Vec<Entry> fails { Error } {
+    let doc = toml.parse(text) catch { e => fail Error { why: "line ${e.line}: ${e.msg}" } }
+    let out: Vec<Entry> = []
+    for job in doc.get_array("job") ?? [] {
+        let blocked = job.get_bool("blocked") ?? false
+        let autostart = job.get_bool("autostart") ?? false
+        out.push(Entry {
+            command: job.get_str("command") ?? "", description: job.get_str("description") ?? ""
+            policy: if blocked { .Blocked } else if autostart { .Autostart } else { .Manual }
+        })
+    }
+    out
+}
+
+/// The jobs declared for `workdir`; none when it has no gobfile.
+pub fn read(workdir: str) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text("$workdir/.config/gobfile.toml")? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir { return [] }
+            fail Error { why: "cannot be read: $kind" }
+        },
+        std.Malformed { .. } => fail Error { why: "is not UTF-8" },
+    }
+    parse(text)?
+}
+
+/// The blocked entry for `command`, if there is one.
+pub fn blocked_entry(entries: Vec<Entry>, command: Vec<str>) -> Option<Entry> {
+    let text = std.text.join(command, " ")
+    for e in entries { if e.policy is .Blocked && e.command == text { return .Some(e.clone()) } }
+    .None
+}

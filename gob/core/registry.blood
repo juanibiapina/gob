@@ -288,6 +288,12 @@ pub fn Registry.launched(mut r: Registry, move launch: Launch, pid: u32, now: St
     id
 }
 
+/// The ID the run will have.
+pub fn Launch.run(launch: Launch) -> str { launch.run_id.clone() }
+
+/// Whether the job would be new.
+pub fn Launch.is_fresh(launch: Launch) -> bool { launch.target is .Fresh(_) }
+
 /// The process of `launch` never came to be, so nothing happened.
 pub fn Launch.abandon(move launch: Launch) {
     let Launch { command: _, workdir: _, stdout_path: _, stderr_path: _, run_id: _, target: _ } = move launch

@@ -1,0 +1,2 @@
+/// Where gob keeps its files.
+Package { name: "gob.paths", caps: [.Env, .Fs, .Process] }

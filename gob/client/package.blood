@@ -1,0 +1,6 @@
+/// Talking to the daemon, starting it when needed.
+Package {
+    name: "gob.client"
+    caps: [.Clock, .Env, .Fs, .Net, .Process]
+    deps: [Dep { name: "gob.core", caps: [] }, Dep { name: "gob.paths", caps: [.Env, .Fs, .Process] }]
+}

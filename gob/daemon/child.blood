@@ -1,0 +1,59 @@
+namespace gob.daemon
+
+/// When a new run's sockets are looked at; servers take a while to open theirs.
+priv const PORT_LOOKS_MS: [u64; 3] = [2_000, 5_000, 10_000]
+/// How often to ask after a child when the system cannot tell us that it ended.
+priv const UNWATCHED_LOOK_MS: u64 = 50
+
+/// Our hold on the process itself.
+pub linear enum Hold {
+    Uncollected { io: std.sys.IoChild, watch: Option<std.os.Fd> }
+    Collected
+}
+
+/// The process behind a live run.
+pub linear struct Child {
+    run_id: str
+    job_id: str
+    pid: u32
+    token: u64
+    started_ms: u64
+    port_looks: u64
+    hold: Hold
+    takedown: Option<gob.procs.Takedown>
+}
+
+/// When this child next needs attention without anything happening.
+pub fn Child.next_look(c: Child, now_ms: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    if c.takedown is .Some(t) { due = .Some(now_ms + t.pause_ms()) }
+    if c.hold is .Uncollected { watch, .. } {
+        if watch is .None { due = .Some(std.num.min(due ?? std.u64.MAX, now_ms + UNWATCHED_LOOK_MS)) }
+        if c.port_looks < PORT_LOOKS_MS.len() {
+            due = .Some(std.num.min(due ?? std.u64.MAX, c.started_ms + PORT_LOOKS_MS[c.port_looks]))
+        }
+    }
+    due
+}
+
+/// Whether it is time to look at the child's sockets again.
+pub fn Child.is_port_look_due(mut c: Child, now_ms: u64) -> bool {
+    if c.port_looks >= PORT_LOOKS_MS.len() || now_ms < c.started_ms + PORT_LOOKS_MS[c.port_looks] { return false }
+    c.port_looks += 1
+    true
+}
+
+/// Lets go of everything without touching the process.
+pub fn Child.release(move c: Child) needs { std.sys.Process, std.sys.Fs } {
+    let Child { run_id: _, job_id: _, pid: _, token: _, started_ms: _, port_looks: _, hold, takedown: _ } = move c
+    match move hold {
+        .Uncollected { io, watch } => {
+            if move watch is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            match move std.sys.IoChild.detach(move io) {
+                .Ok(_) => {},
+                .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) },
+            }
+        },
+        .Collected => {},
+    }
+}

@@ -1,0 +1,441 @@
+namespace gob.daemon
+
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 1
+priv const FIRST_TOKEN: u64 = 2
+
+/// How long a new daemon waits for the last one to finish.
+priv const TURN_MS: u64 = 30_000
+/// What is left of a crashed daemon's jobs gets this long to end cleanly.
+priv const ORPHAN_GRACE_MS: u64 = 2_000
+/// A departing daemon gives clients this long to read their last answer.
+priv const FAREWELL_MS: u64 = 1_000
+
+/// Why the daemon could not start.
+pub struct Trouble { why: str }
+
+impl Show for Trouble { fn show(t: Self, mut out: str) { out.push(t.why) } }
+
+@derive(Copy)
+pub enum Mood {
+    Serving
+    /// Every job is being stopped; no new ones start.
+    Closing
+}
+
+pub linear struct Daemon {
+    poller: std.sys.Poller
+    listener: std.os.Fd
+    signals: std.sys.SignalWatcher
+    log: Log
+    store: gob.store.Store
+    jobs: gob.core.Registry
+    conns: Vec<Conn>
+    children: Vec<Child>
+    next_token: u64
+    mood: Mood
+}
+
+/// What a running daemon touches.
+pub bundle World = {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll
+    std.sys.Signals, std.sys.Random, gob.procs.Procs, std.sys.Stdio
+}
+
+/// Waits until no other daemon is alive and claims the place. `None` when one is serving.
+priv fn take_turn(paths: gob.paths.Paths) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Trouble } {
+    let lock = std.sys.Fs.open(paths.lock_file(), .ReadWriteCreate) catch { e => fail Trouble { why: "failed to open lock: $e" } }
+    let give_up = ticks_ms() + TURN_MS
+    loop {
+        let held = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        // Daemons from before gob had a lock are found by their socket alone.
+        if is_served(paths.socket()) {
+            std.sys.Fs.close_quiet(move lock)
+            return .None
+        }
+        if held { return .Some(move lock) }
+        if ticks_ms() > give_up {
+            std.sys.Fs.close_quiet(move lock)
+            fail Trouble { why: "another daemon holds ${paths.lock_file()} but does not answer" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn is_served(socket: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(socket) catch { std.sys.IoError { .. } => return false }
+    let _ = try std.sys.Net.close(move fd)
+    true
+}
+
+/// Ends what a crashed daemon left running and closes its records.
+priv fn recover(mut store: gob.store.Store, log: Log) needs { std.sys.Fs, std.sys.Clock, gob.procs.Procs } fails { gob.store.Error } {
+    log.info("previous shutdown was not clean, performing crash recovery")
+    let orphans = store.orphans()?
+    let downs: Vec<gob.procs.Takedown> = []
+    for o in orphans {
+        log.info("found orphan run ${o.run_id} pid ${o.pid}")
+        downs.push(gob.procs.Takedown.of_orphan(o.pid, std.num.max(o.started.unix_ms, 0).to_u64() * 1_000, ORPHAN_GRACE_MS, ticks_ms()))
+    }
+    let done: Vec<bool> = [false for _ in orphans]
+    while done.contains(false) {
+        for i in 0..downs.len() {
+            if done[i] { continue }
+            match downs[i].look(ticks_ms()) {
+                .Waiting => continue,
+                .Gone => {},
+                .Survived(pids) => log.warn("orphan run ${orphans[i].run_id} left processes that cannot be killed: ${pid_list(pids)}"),
+            }
+            done[i] = true
+            store.mark_lost(orphans[i].run_id, now())?
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn pid_list(pids: Vec<u32>) -> str { std.text.join(["$pid" for pid in pids], ", ") }
+
+/// Serves until told to stop. Answers false when another daemon already does.
+pub fn serve(paths: gob.paths.Paths) -> bool needs { World } fails { Trouble } {
+    paths.create() catch { e => fail Trouble { why: "failed to create directories: $e" } }
+    let .Some(lock) = take_turn(paths)? else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
+    let log = Log.open(paths.daemon_log()) catch { e => fail Trouble { why: "failed to open log: $e" } }
+    let d = open(paths, move log)?
+    d.log.info("daemon started")
+    d.run()
+    d.close(paths)
+    true
+}
+
+priv fn open(paths: gob.paths.Paths, move log: Log) -> Daemon needs { World } fails { Trouble } {
+    errdefer log.close()
+    let store = gob.store.Store.open(paths.database(), "${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}") catch { e => fail Trouble { why: "$e" } }
+    errdefer store.close()
+    let jobs = try {
+        if !store.was_clean_shutdown()? { recover(mut store, log)? }
+        store.mark_started()?
+        gob.core.Registry.new(paths.job_logs(), store.load()?)
+    } catch { e => fail Trouble { why: "$e" } }
+    try {
+        let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
+        errdefer close_signals(move signals)
+        // The pid file comes first: whoever can connect can also read it.
+        std.sys.write_text(paths.pid_file(), "${std.sys.Process.pid()}")?
+        if std.sys.Fs.exists(paths.socket())? { std.sys.Fs.remove(paths.socket())? }
+        let listener = std.sys.Unix.listen_with_mode(paths.socket(), 128, 0o600)?
+        errdefer std.sys.Fs.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+            std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+        }
+        Daemon {
+            poller, listener: move listener, signals: move signals, log: move log, store: move store, jobs
+            conns: Vec.new_linear(), children: Vec.new_linear(), next_token: FIRST_TOKEN, mood: .Serving
+        }
+    } catch { e => fail Trouble { why: "failed to listen: $e" } }
+}
+
+pub fn Daemon.close(move d: Daemon, paths: gob.paths.Paths) needs { World } {
+    let Daemon { poller, listener, signals, log, store, jobs, conns, children, next_token: _, mood: _ } = move d
+    conns.drain_with { move c => c.close() }
+    children.drain_with { move c => c.release() }
+    // A run that could not be ended is left on record for the next daemon to deal with.
+    if jobs.running() == 0 {
+        store.mark_stopped() catch { e => log.warn("$e") }
+    } else {
+        log.warn("some jobs could not be stopped; the next daemon will try again")
+    }
+    store.close()
+    let _ = try std.sys.Fs.remove(paths.socket())
+    let _ = try std.sys.Fs.remove(paths.pid_file())
+    std.sys.Fs.close_quiet(move listener)
+    close_signals(move signals)
+    let _ = try std.sys.Poll.close(mut poller)
+    log.info("daemon shut down")
+    log.close()
+}
+
+pub fn Daemon.run(mut d: Daemon) needs { World } {
+    let events: Vec<std.sys.PollEvent> = []
+    let farewell: Option<u64> = .None
+    loop {
+        let timeout: Option<u64> = match d.next_deadline(farewell) {
+            .Some(at) => .Some(at.saturating_sub(ticks_ms()) * 1_000_000),
+            .None => .None,
+        }
+        let _ = std.sys.Poll.wait(mut d.poller, mut events, timeout) catch { e => { d.log.warn("waiting failed: $e"); 0u64 } }
+        for e in events {
+            match e.token.raw {
+                LISTENER => d.accept(),
+                SIGNALS => while d.next_signal() is .Some(s) {
+                    d.log.info("received signal ${s.number()}")
+                    d.begin_closing()
+                },
+                _ => {},
+            }
+        }
+        d.tend_children()
+        d.tend_conns()
+        if d.mood is .Closing && d.is_finished() {
+            if farewell is .None { farewell = .Some(ticks_ms() + FAREWELL_MS) }
+            if d.conns.is_empty() || ticks_ms() >= (farewell ?? 0) { break }
+        }
+    }
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    // Nothing is left that a signal could interrupt.
+    let _ = try w.close()
+}
+
+pub fn Daemon.next_signal(d: Daemon) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    std.sys.Signals.try_recv(d.signals) catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn Daemon.next_deadline(d: Daemon, farewell: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let now_ms = ticks_ms()
+    let due = farewell
+    for i in 0..d.children.len() {
+        if d.children[i].next_look(now_ms) is .Some(at) { due = .Some(std.num.min(due ?? std.u64.MAX, at)) }
+    }
+    due
+}
+
+/// Whether every job has stopped, or refused to in every way we know.
+pub fn Daemon.is_finished(d: Daemon) -> bool {
+    for i in 0..d.children.len() {
+        if d.jobs.stop_progress(d.children[i].run_id) is .Pending { return false }
+    }
+    true
+}
+
+pub fn Daemon.token(mut d: Daemon) -> u64 {
+    d.next_token += 1
+    d.next_token - 1
+}
+
+pub fn Daemon.accept(mut d: Daemon) needs { World } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(d.listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { d.log.warn("accepting a connection failed: $kind") }
+                return
+            },
+        }
+        let token = d.token()
+        let watched = try std.sys.Poll.register_fd(mut d.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+        let conn = Conn.new(move fd, token)
+        if watched is .Err(_) { conn.close() } else { d.conns.push_linear(move conn) }
+    }
+}
+
+/// Carries out what a change asks for, in order.
+pub fn Daemon.carry_out(mut d: Daemon, mut fx: Vec<gob.core.Effect>) needs { World } {
+    for effect in fx {
+        match effect {
+            .Publish(event) => {
+                let line = std.json.encode(event)
+                for i in 0..d.conns.len() {
+                    let hears = match d.conns[i].purpose {
+                        .Subscribed { workdir } => workdir.is_empty() || workdir == event.job.workdir,
+                        .Asking | .Waiting(_) | .Leaving => false,
+                    }
+                    if hears { d.conns[i].say(line) }
+                }
+            },
+            .RemoveLogs { stdout_path, stderr_path } => {
+                // Already gone is as good as removed.
+                let _ = try std.sys.Fs.remove(stdout_path)
+                let _ = try std.sys.Fs.remove(stderr_path)
+            },
+            _ => d.store.apply(d.jobs, effect) catch { e => d.log.warn("$e") },
+        }
+    }
+    fx.clear()
+}
+
+pub fn Daemon.child_of(d: Daemon, run_id: str) -> Option<u64> {
+    for i in 0..d.children.len() { if d.children[i].run_id == run_id { return .Some(i) } }
+    .None
+}
+
+/// Starts the process of `launch` and answers its job's ID.
+pub fn Daemon.begin_run(mut d: Daemon, move launch: gob.core.Launch, env: Vec<str>) -> str needs { World } fails { Failure } {
+    let io = match move (try spawn(launch, env)) {
+        .Ok(io) => move io,
+        .Err(e) => { launch.abandon(); fail Failure { why: e.why } },
+    }
+    let pid = io.pid()
+    let run_id = launch.run()
+    let fx: Vec<gob.core.Effect> = []
+    let job_id = match try d.jobs.launched(move launch, pid, now(), mut fx) {
+        .Ok(id) => id,
+        .Err(r) => { std.sys.IoChild.abort(move io); fail refused(r) },
+    }
+    d.carry_out(mut fx)
+    let token = d.token()
+    let watch = gob.procs.Procs.watch_exit(pid)
+    if watch is .Some(fd) {
+        let _ = try std.sys.Poll.register_fd(mut d.poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+    }
+    d.children.push_linear(Child {
+        run_id, job_id: job_id.clone(), pid, token, started_ms: ticks_ms(), port_looks: 0
+        hold: .Uncollected { io: move io, watch: move watch }, takedown: .None
+    })
+    job_id
+}
+
+/// Asks a job to stop. Answers the run to wait for, if one was running, and its PID.
+pub fn Daemon.begin_stop(mut d: Daemon, job_id: str, force: bool) -> (Option<str>, u32) needs { World } fails { gob.core.Refusal } {
+    let fx: Vec<gob.core.Effect> = []
+    let ask = d.jobs.stop(job_id, now(), mut fx)?
+    d.carry_out(mut fx)
+    match ask {
+        .Idle { pid } => (.None, pid),
+        .Begin { run_id, pid } => {
+            if d.child_of(run_id) is .Some(i) {
+                if d.children[i].takedown is .None {
+                    d.children[i].takedown = .Some(gob.procs.Takedown.of_child(pid, force, ticks_ms()))
+                } else {
+                    // An earlier stop failed even with SIGKILL, so there is nothing gentler to retry.
+                    d.force(i)
+                }
+            }
+            (.Some(run_id), pid)
+        },
+        .UnderWay { run_id, pid } => {
+            if force { if d.child_of(run_id) is .Some(i) { d.force(i) } }
+            (.Some(run_id), pid)
+        },
+    }
+}
+
+pub fn Daemon.force(mut d: Daemon, i: u64) needs { gob.procs.Procs, std.sys.Clock } {
+    let .Some(t) = std.mem.take(mut d.children[i].takedown) else { return }
+    t.force(ticks_ms())
+    d.children[i].takedown = .Some(t)
+}
+
+/// Stops everything and refuses new work. Subscribers are let go at once.
+pub fn Daemon.begin_closing(mut d: Daemon) needs { World } {
+    if d.mood is .Closing { return }
+    d.mood = .Closing
+    d.log.info("shutting down daemon")
+    for i in 0..d.conns.len() { if d.conns[i].purpose is .Subscribed { .. } { d.conns[i].purpose = .Leaving } }
+    for id in d.jobs.running_ids("") { let _ = try d.begin_stop(id, false) }
+}
+
+/// Collects children that ended, moves stops along and looks at sockets that are due.
+pub fn Daemon.tend_children(mut d: Daemon) needs { World } {
+    let fx: Vec<gob.core.Effect> = []
+    let i: u64 = 0
+    while i < d.children.len() {
+        d.collect(i, mut fx)
+        d.move_takedown(i, mut fx)
+        if d.children[i].hold is .Uncollected { .. } && d.children[i].is_port_look_due(ticks_ms()) {
+            let run_id = d.children[i].run_id.clone()
+            if (try scan(d.children[i].pid)).ok() is .Some(ports) { d.jobs.found_ports(run_id, ports, mut fx) }
+        }
+        d.carry_out(mut fx)
+        if d.children[i].hold is .Collected && d.jobs.stop_progress(d.children[i].run_id) is .Stopped {
+            if d.children.try_remove(i) is .Some(done) { done.release() }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Takes in the exit of child `i`, if it has one.
+pub fn Daemon.collect(mut d: Daemon, i: u64, mut fx: Vec<gob.core.Effect>) needs { World } {
+    if d.children[i].hold is .Collected { return }
+    let pid = d.children[i].pid
+    let ended = match gob.procs.Procs.find(pid) { .Some(p) => p.zombie, .None => true }
+    if !ended { return }
+    if std.mem.take(mut d.children[i].takedown) is .Some(t) {
+        t.before_collecting()
+        d.children[i].takedown = .Some(t)
+    }
+    match std.mem.replace(mut d.children[i].hold, .Collected) {
+        .Uncollected { io, watch } => {
+            if move watch is .Some(fd) {
+                let _ = try std.sys.Poll.deregister_fd(mut d.poller, fd.borrow())
+                std.sys.Fs.close_quiet(move fd)
+            }
+            let exit: gob.core.Exit = match (try std.sys.IoChild.wait(move io)).ok() {
+                .Some(.Code { code }) => .Code(code),
+                .Some(.Signal { .. }) | .Some(.Unknown) | .None => .Killed,
+            }
+            let _ = d.jobs.advance(d.children[i].run_id, .Exited(exit), now(), mut fx)
+        },
+        .Collected => {},
+    }
+}
+
+pub fn Daemon.move_takedown(mut d: Daemon, i: u64, mut fx: Vec<gob.core.Effect>) needs { World } {
+    let .Some(t) = std.mem.take(mut d.children[i].takedown) else { return }
+    let verdict = t.look(ticks_ms())
+    d.children[i].takedown = .Some(t)
+    let run_id = d.children[i].run_id.clone()
+    match verdict {
+        .Waiting => {},
+        // The process itself may still wait to be collected; then the next round finishes this.
+        .Gone => { let _ = d.jobs.advance(run_id, .TreeGone, now(), mut fx) },
+        .Survived(pids) => {
+            let error = "process tree has ${pids.len()} surviving processes after SIGKILL: ${pid_list(pids)}"
+            d.log.warn("run $run_id: $error")
+            let _ = d.jobs.advance(run_id, .TreeSurvived(error), now(), mut fx)
+        },
+    }
+}
+
+priv fn scan(pid: u32) -> Vec<gob.core.Port> needs { gob.procs.Procs } fails { std.sys.IoError } {
+    [
+        gob.core.Port { port: found.1.port, protocol: found.1.protocol.clone(), pid: found.0, address: found.1.address.clone() }
+        for found in gob.procs.tree_listeners(pid)?
+    ]
+}
+
+/// Reads requests, sends answers, and drops connections that are done or broken.
+pub fn Daemon.tend_conns(mut d: Daemon) needs { World } {
+    let i: u64 = 0
+    while i < d.conns.len() {
+        if d.tend_conn(i) { i += 1 } else {
+            if d.conns.try_remove(i) is .Some(c) {
+                let _ = try std.sys.Poll.deregister_fd(mut d.poller, c.fd.borrow())
+                c.close()
+            }
+        }
+    }
+}
+
+/// Moves one connection along. Answers false when it is over.
+pub fn Daemon.tend_conn(mut d: Daemon, i: u64) -> bool needs { World } {
+    let was_blocked = d.conns[i].blocked
+    let was_deaf = d.conns[i].deaf
+    if !d.conns[i].receive() { return false }
+    match d.conns[i].purpose {
+        .Asking => {
+            if d.conns[i].take_request() is .Some(line) { d.handle(i, line) } else if d.conns[i].deaf { return false }
+        },
+        .Waiting(_) => d.settle(i),
+        .Subscribed { .. } => {
+            if d.conns[i].deaf || d.conns[i].backlog() > MAX_BACKLOG { return false }
+            d.conns[i].inbox.clear()
+        },
+        .Leaving => {},
+    }
+    if !d.conns[i].send() { return false }
+    if d.conns[i].purpose is .Leaving && d.conns[i].backlog() == 0 { return false }
+    if d.conns[i].blocked != was_blocked || d.conns[i].deaf != was_deaf {
+        // A closed peer stays readable for ever, so stop asking once it has nothing more to say.
+        let interest = std.sys.Interest.empty()
+        if !d.conns[i].deaf { interest = interest.with(.Readable) }
+        if d.conns[i].blocked { interest = interest.with(.Writable) }
+        let token = std.sys.Token { raw: d.conns[i].token }
+        let _ = try std.sys.Poll.modify_fd(mut d.poller, d.conns[i].fd.borrow(), token, interest)
+    }
+    true
+}

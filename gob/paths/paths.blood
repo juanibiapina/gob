@@ -1,0 +1,49 @@
+namespace gob.paths
+
+/// gob's files. The runtime directory holds what belongs to a live daemon, the state directory
+/// what outlives it.
+@derive(Eq, Show)
+pub struct Paths { pub runtime: str, pub state: str }
+
+pub fn Paths.socket(p: Paths) -> str { "${p.runtime}/daemon.sock" }
+pub fn Paths.pid_file(p: Paths) -> str { "${p.runtime}/daemon.pid" }
+/// Held for as long as a daemon lives, so there is never a second one.
+pub fn Paths.lock_file(p: Paths) -> str { "${p.runtime}/daemon.lock" }
+pub fn Paths.daemon_log(p: Paths) -> str { "${p.runtime}/daemon.log" }
+pub fn Paths.database(p: Paths) -> str { "${p.state}/state.db" }
+pub fn Paths.job_logs(p: Paths) -> str { "${p.state}/logs" }
+
+priv fn base(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(dir) => if dir.starts_with("/") { dir } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+/// The XDG base directories, with each system's own defaults.
+pub fn Paths.find() -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let (runtime, state): (str, str) = if std.os.target() is .MacOs {
+        ("$home/Library/Application Support", "$home/Library/Application Support")
+    } else {
+        ("/run/user/${std.os.current_euid() ?? 0}", "$home/.local/state")
+    }
+    Paths { runtime: "${base("XDG_RUNTIME_DIR", runtime)}/gob", state: "${base("XDG_STATE_HOME", state)}/gob" }
+}
+
+/// Makes the directories, readable by their owner alone.
+pub fn Paths.create(p: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in [p.runtime.clone(), p.state.clone(), p.job_logs()] {
+        if std.sys.Fs.exists(dir)? { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+            // Another gob made it in the meantime.
+            std.sys.IoError { kind: .Exists, .. } => {},
+            e => fail e,
+        }
+    }
+}
+
+/// The working directory with symlinks resolved, so a directory reached through a symlink has the
+/// same jobs as the real one.
+pub fn workdir() -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(".")? }
