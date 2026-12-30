@@ -83,13 +83,50 @@ priv fn log_size(path: str) -> u64 needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.len, .None => 0 }
 }
 
+/// Rings when a process ends or a signal comes, so that neither has to wait for the next look.
+priv linear struct Bell { poller: Option<std.sys.Poller>, exit: Option<std.os.Fd> }
+
+priv fn Bell.open(signals: std.sys.SignalWatcher, pid: u32) -> Bell needs { std.sys.Poll, std.sys.Signals, gob.procs.Procs } {
+    let exit = gob.procs.Procs.watch_exit(pid)
+    let poller = try {
+        let p = std.sys.Poll.open()?
+        if exit is .Some(fd) { std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))? }
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+        Option.Some(p)
+    } catch { std.sys.IoError { .. } => .None }
+    Bell { poller, exit: move exit }
+}
+
+/// Waits for the bell, at most until the next look is due.
+priv fn Bell.wait(mut b: Bell) needs { std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    if std.mem.take(mut b.poller) is .Some(p) {
+        let rang = try std.sys.Poll.wait(mut p, mut events, .Some((LOOK_MS * 1_000_000).to_u64()))
+        b.poller = .Some(p)
+        if rang is .Ok(_) { return }
+    }
+    std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+}
+
+priv fn Bell.close(move b: Bell) needs { std.sys.Poll, std.sys.Fs } {
+    let Bell { poller, exit } = move b
+    if poller is .Some(p) {
+        let queue = p.clone()
+        // The program is about to end, and the queue with it.
+        let _ = try std.sys.Poll.close(mut queue)
+    }
+    if move exit is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
 /// Waits until the run of `job` ends, printing its output as it comes if `show`.
 pub fn watch(job: gob.core.JobView, show: bool) -> Watched
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, gob.procs.Procs }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Poll, gob.procs.Procs }
     fails { Failure }
 {
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Failure { why: "$e" } }
     defer signals.close() catch { std.sys.IoError { .. } => {} }
+    let bell = Bell.open(signals, job.pid)
+    defer bell.close()
     let follower = Follower.new()
     if show { follower.add_job(job) }
     // A PID with its start time is this process and no later one.
@@ -110,7 +147,8 @@ pub fn watch(job: gob.core.JobView, show: bool) -> Watched
             quiet = std.time.Timer.start()
         }
         if begin.elapsed_ms() > patience && quiet.elapsed_ms() > SILENCE_MS { return .PossiblyStuck }
-        let got = std.sys.Signals.wait(signals, .Some((LOOK_MS * 1_000_000).to_u64())) catch { std.sys.IoError { .. } => .None }
+        bell.wait()
+        let got = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }
         if got is .Some(_) { return .LeftAlone }
     }
 }
