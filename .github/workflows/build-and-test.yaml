@@ -33,10 +33,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-latest, os: linux, arch: amd64 }
+          # Newer Ubuntu releases install a musl that only runs on recent x86 processors.
+          - { runner: ubuntu-24.04, os: linux, arch: amd64 }
           - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
-          - { runner: ubuntu-latest, os: darwin, arch: arm64 }
-          - { runner: ubuntu-latest, os: darwin, arch: amd64 }
+          - { runner: ubuntu-24.04, os: darwin, arch: arm64 }
+          - { runner: ubuntu-24.04, os: darwin, arch: amd64 }
     runs-on: ${{ matrix.runner }}
     steps:
     - uses: actions/checkout@v7
@@ -64,6 +65,13 @@ jobs:
     - name: Try the package
       if: matrix.os == 'linux'
       run: scripts/try-package dist/*.tar.gz
+
+    - name: Try the package on an old processor
+      if: matrix.os == 'linux' && matrix.arch == 'amd64'
+      run: |
+        sudo apt-get install -y qemu-user
+        tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP" gob
+        qemu-x86_64 -cpu Nehalem "$RUNNER_TEMP/gob" --version
 
     - uses: actions/upload-artifact@v7
       with:

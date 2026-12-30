@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix the Linux x86 binary crashing on processors without AVX2 and BMI instructions.
+
 ## [4.0.0] - 2026-12-30
 
 ### Added
