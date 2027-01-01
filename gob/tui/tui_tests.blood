@@ -310,6 +310,59 @@ test "marking rows with the mouse copies them as plain text" {
     assert wishes == [Wish.Copy { text: "two\nthree", what: "2 line(s)" }]
 }
 
+priv fn numbered(what: str, n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n { out.push_str("$what $i\n") }
+    out
+}
+
+test "J and K scroll stderr from any panel when stdout has little to show" {
+    let panels: Vec<u32> = ['1', '2', '3', '5']
+    for quiet in 0..2 {
+        for panel in panels {
+            let s = State.new("/w", "/home", [])
+            let _ = s.take(.Resized { width: 120, height: 40 }, 0)
+            let _ = s.take(.Logged { stdout: numbered("out", quiet), stderr: numbered("err", 200) }, 0)
+            let _ = s.take(.Pressed(.Char(panel)), 0)
+            assert s.layout().stderr.h > s.layout().stdout.h
+            let end = s.stderr.top
+            let _ = s.take(.Pressed(.Char('K')), 0)
+            assert s.stderr.top == end - 1 && !s.follow
+            let _ = s.take(.Pressed(.Char('J')), 0)
+            assert s.stderr.top == end && s.follow
+        }
+    }
+}
+
+test "J and K scroll stdout when both logs are long" {
+    let s = State.new("/w", "/home", [])
+    let _ = s.take(.Resized { width: 120, height: 40 }, 0)
+    let _ = s.take(.Logged { stdout: numbered("out", 200), stderr: numbered("err", 200) }, 0)
+    let (out, err) = (s.stdout.top, s.stderr.top)
+    let _ = s.take(.Pressed(.Char('K')), 0)
+    assert s.stdout.top == out - 1 && s.stderr.top == err
+}
+
+test "the logs change places only while they are followed" {
+    let s = State.new("/w", "/home", [])
+    let _ = s.take(.Resized { width: 120, height: 40 }, 0)
+    let _ = s.take(.Logged { stdout: numbered("out", 0), stderr: numbered("err", 200) }, 0)
+    let _ = s.take(.Pressed(.Char('K')), 0)
+    let (before, top) = (s.layout(), s.stderr.top)
+    let _ = s.take(.Logged { stdout: numbered("out", 200), stderr: numbered("err", 200) }, 0)
+    assert s.layout() == before && s.stderr.top == top
+    let _ = s.take(.Pressed(.Char('f')), 0)
+    assert s.layout().stdout.h > s.layout().stderr.h
+}
+
+test "scrolling up a log that fits keeps following it" {
+    let s = State.new("/w", "/home", [])
+    let _ = s.take(.Resized { width: 120, height: 40 }, 0)
+    let _ = s.take(.Pressed(.Char('K')), 0)
+    let _ = s.take(.Logged { stdout: numbered("out", 0), stderr: numbered("err", 200) }, 0)
+    assert s.follow && s.layout().stderr.h > s.layout().stdout.h
+}
+
 test "typing a command starts it" {
     let s = State.new("/w", "/home", ["A=1"])
     let _ = s.take(.Pressed(.Char('n')), 0)

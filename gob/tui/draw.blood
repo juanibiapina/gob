@@ -376,11 +376,11 @@ pub fn recolor(old: terminal.Style, base: terminal.Style, codes: str) -> termina
 priv fn hints(focus: Panel) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = match focus {
         .Jobs => [("↑↓", "navigate"), ("s", "stop"), ("S", "kill"), ("r", "restart"), ("d", "delete"), ("c", "copy"), ("n", "new")
-            ("H/L", "scroll log"), ("w", "wrap"), ("a", "all dirs")],
+            ("H/J/K/L", "scroll log"), ("w", "wrap"), ("a", "all dirs")],
         .Ports => [("↑↓", "navigate"), ("g/G", "first/last"), ("s/S", "stop/kill"), ("r", "restart"), ("d", "delete")
-            ("H/L", "scroll log"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
+            ("H/J/K/L", "scroll log"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
         .Runs => [("↑↓", "select run"), ("g/G", "first/last"), ("s/S", "stop/kill"), ("r", "restart"), ("d", "delete run")
-            ("H/L", "scroll log"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
+            ("H/J/K/L", "scroll log"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
         .Stdout | .Stderr => [("↑↓", "scroll"), ("h/l", "left/right"), ("g/G", "top/bottom"), ("s/S", "stop/kill"), ("r", "restart")
             ("d", "delete"), ("f", "follow"), ("w", "wrap"), ("1-5", "panels")],
     }
@@ -438,7 +438,7 @@ priv fn draw_new_job(s: State, mut g: terminal.Grid, field: Field) {
 priv const HELP: [(str, [(str, str); 7]); 4] = [
     ("Navigation", [("↑/k ↓/j", "move cursor"), ("g/G", "first/last"), ("tab", "switch panel"), ("1-5", "panels"), ("", ""), ("", ""), ("", "")]),
     ("Job Actions (any panel)", [("s", "stop (SIGTERM)"), ("S", "kill (SIGKILL)"), ("r", "restart"), ("d", "delete stopped"), ("c", "copy command"), ("n", "new job"), ("", "")]),
-    ("Log Viewer", [("↑/k ↓/j", "scroll vertical"), ("h/l", "scroll horizontal"), ("H/L", "scroll log (any panel)"), ("pgup/pgdn", "page scroll"), ("g/G", "top/bottom"), ("f", "toggle follow"), ("w", "toggle wrap")]),
+    ("Log Viewer", [("↑/k ↓/j", "scroll vertical"), ("h/l", "scroll horizontal"), ("H/J/K/L", "scroll log (any panel)"), ("pgup/pgdn", "page scroll"), ("g/G", "top/bottom"), ("f", "toggle follow"), ("w", "toggle wrap")]),
     ("Other", [("a", "toggle all dirs"), ("?", "this help"), ("q/esc", "quit"), ("", ""), ("", ""), ("", ""), ("", "")]),
 ]
 

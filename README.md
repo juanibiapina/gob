@@ -135,13 +135,16 @@ The TUI has an info bar and five panels:
 - **Panel 4 (stdout)**: Standard output of selected run
 - **Panel 5 (stderr)**: Standard error of selected run
 
+The focused log panel gets most of the height. Otherwise stdout does, or stderr when only stderr has more than a few lines.
+
 ### Key Bindings
 
 | Key | Action |
 |-----|--------|
 | `↑/k`, `↓/j` | Navigate / scroll |
 | `h/l` | Scroll log horizontally (in log panels) |
-| `H/L` | Scroll log horizontally (from jobs/runs panels) |
+| `J/K` | Scroll the larger log (from any panel) |
+| `H/L` | Scroll logs horizontally (from any panel) |
 | `g/G` | Go to first/last |
 | `f` | Toggle follow mode |
 | `w` | Toggle line wrap |

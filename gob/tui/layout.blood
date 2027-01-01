@@ -20,7 +20,10 @@ pub struct Layout {
 
 pub fn Area.contains(a: Area, x: u64, y: u64) -> bool { x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h }
 
-pub fn State.layout(s: State) -> Layout {
+pub fn State.layout(s: State) -> Layout { s.layout_around(s.main_log) }
+
+/// The layout when `main` is the large one of the two logs.
+priv fn State.layout_around(s: State, main: Panel) -> Layout {
     let height = std.num.max(s.height.saturating_sub(1), 8)
     let left = std.num.clamp(s.width * 40 / 100, 40, 60)
     let right = s.width.saturating_sub(left)
@@ -31,7 +34,7 @@ pub fn State.layout(s: State) -> Layout {
     let runs = std.num.max(rest * 30 / 100, 5)
     let jobs = Area { x: 0, y: 3, w: left, h: rest.saturating_sub(ports + runs) }
     let below = jobs.y + jobs.h
-    let errors = std.num.max(height * (if s.focus is .Stderr { 80 } else { 20 }) / 100, 4)
+    let errors = std.num.max(height * (if main is .Stderr { 80 } else { 20 }) / 100, 4)
     Layout {
         info, jobs
         about: if about == 0 { .None } else { .Some(Area { x: 0, y: below, w: left, h: about }) }
@@ -41,6 +44,17 @@ pub fn State.layout(s: State) -> Layout {
         stderr: Area { x: left, y: height - errors, w: right, h: errors }
         status: Area { x: 0, y: height, w: s.width, h: 1 }
     }
+}
+
+/// The log that deserves the room: the one with the focus, or else stdout, unless only stderr has more
+/// than fits in the small panel.
+pub fn State.pick_main_log(s: State) -> Panel {
+    if s.focus is .Stdout | .Stderr { return s.focus }
+    // Logs that grow must not change places while someone reads back in them.
+    if !s.follow { return s.main_log }
+    let stdout_fits = s.stdout.rows.len() <= s.layout_around(.Stderr).stdout.h.saturating_sub(2)
+    let stderr_fits = s.stderr.rows.len() <= s.layout_around(.Stdout).stderr.h.saturating_sub(2)
+    if stdout_fits && !stderr_fits { .Stderr } else { .Stdout }
 }
 
 pub fn Layout.panel_at(l: Layout, x: u64, y: u64) -> Option<Panel> {

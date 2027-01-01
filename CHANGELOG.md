@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Give stderr most of the height in the TUI when stdout has little or no output.
+- Scroll the larger log with `J`/`K` from any panel in the TUI.
+
 ## [4.0.1] - 2026-12-30
 
 ### Fixed

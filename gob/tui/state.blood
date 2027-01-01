@@ -76,6 +76,8 @@ pub struct State {
     pub run_list: List = List {}
     pub stdout: LogPane = LogPane {}
     pub stderr: LogPane = LogPane {}
+    /// The log with most of the room, which `J` and `K` scroll from any panel.
+    pub main_log: Panel = .Stdout
     pub follow: bool = true
     pub wrap: bool = false
     pub selection: Option<Selection> = .None
@@ -172,12 +174,23 @@ priv fn State.fit(mut s: State) {
     s.job_list.fit(l.jobs.h.saturating_sub(2), s.jobs.len())
     s.port_list.fit(l.ports.h.saturating_sub(3), s.ports().len())
     s.run_list.fit(l.runs.h.saturating_sub(2 + s.run_header_rows()), s.run_count())
-    s.stdout.fit(l.stdout.w.saturating_sub(4), l.stdout.h.saturating_sub(2), s.wrap)
-    s.stderr.fit(l.stderr.w.saturating_sub(4), l.stderr.h.saturating_sub(2), s.wrap)
+    s.fit_logs()
+    // Wrapping decides how many rows there are, so this comes after it.
+    let main = s.pick_main_log()
+    if main != s.main_log {
+        s.main_log = main
+        s.fit_logs()
+    }
     if s.follow {
         s.stdout.top = s.stdout.bottom()
         s.stderr.top = s.stderr.bottom()
     }
+}
+
+priv fn State.fit_logs(mut s: State) {
+    let l = s.layout()
+    s.stdout.fit(l.stdout.w.saturating_sub(4), l.stdout.h.saturating_sub(2), s.wrap)
+    s.stderr.fit(l.stderr.w.saturating_sub(4), l.stderr.h.saturating_sub(2), s.wrap)
 }
 
 /// Rows above the first run: totals, progress if there is any, and a gap.
@@ -289,6 +302,8 @@ priv fn State.press_main(mut s: State, key: Key, now_ms: u64) -> Vec<Wish> {
             'w' => { s.wrap = !s.wrap; return [] },
             'H' => { s.stdout.scroll_left(SIDE_STEP); s.stderr.scroll_left(SIDE_STEP); return [] },
             'L' => { s.stdout.scroll_right(SIDE_STEP); s.stderr.scroll_right(SIDE_STEP); return [] },
+            'J' => { s.scroll(s.main_log, 1); return [] },
+            'K' => { s.scroll(s.main_log, -1); return [] },
             's' | 'S' | 'r' | 'd' => if !(c == 'd' && s.focus is .Runs) { return s.press_lifecycle(c) },
             _ => {},
         },
@@ -300,8 +315,6 @@ priv fn State.press_main(mut s: State, key: Key, now_ms: u64) -> Vec<Wish> {
                 .Some(job) => [.Copy { text: job.command_text(), what: "Command" }],
                 .None => [],
             },
-            .Char('K') => { s.scroll(.Stdout, -1); [] },
-            .Char('J') => { s.scroll(.Stdout, 1); [] },
             _ => match list_target(key, s.job_list, s.jobs.len()) { .Some(at) => s.select_job(at), .None => [] },
         },
         .Ports => {
@@ -370,7 +383,8 @@ priv fn State.scroll(mut s: State, panel: Panel, rows: i64) {
     let at = if panel is .Stderr { s.stderr.top } else { s.stdout.top }
     let to = if rows < 0 { at.saturating_sub((-rows).to_u64()) } else { at + rows.to_u64() }
     if panel is .Stderr { s.stderr.scroll_to(to) } else { s.stdout.scroll_to(to) }
-    s.follow = rows > 0 && (if panel is .Stderr { s.stderr.is_at_bottom() } else { s.stdout.is_at_bottom() }) || (rows > 0 && s.follow)
+    let at_end = if panel is .Stderr { s.stderr.is_at_bottom() } else { s.stdout.is_at_bottom() }
+    s.follow = if rows < 0 { s.follow && at_end } else { s.follow || at_end }
 }
 
 priv fn State.press_log(mut s: State, panel: Panel, key: Key) {
