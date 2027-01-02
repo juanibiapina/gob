@@ -61,7 +61,7 @@ interactive and blocks, so do not run it yourself.
 
 `gob run` and `gob await` flag a job as potentially stuck when there is no output for
 1 min past its expected duration (average duration + 1 min, or 5 min with no history).
-The job keeps running regardless. Inspect with `gob logs <id>` or `gob stdout <id>`,
+They exit with 124 and the job keeps running. Inspect with `gob logs <id>` or `gob stdout <id>`,
 then `gob await <id>` to keep waiting.
 
 ## Examples

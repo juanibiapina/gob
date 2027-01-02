@@ -163,6 +163,9 @@ priv fn patience_text(job: gob.core.JobView) -> str {
     "  Stuck detection: timeout after ${gob.core.duration_text(patience_ms(job.expected_upper_duration_ms))}\n"
 }
 
+/// What `run` and `await` exit with when they stop waiting for a job that still runs, as `timeout` does.
+priv const GAVE_UP: u8 = 124
+
 priv fn stuck_text(id: str) -> str {
     let out = "\nJob $id possibly stuck (no output for 1m)\n  gob stdout $id   # check current output\n"
     out.push("  gob await $id    # continue waiting with output\n  gob stop $id     # stop the job\n")
@@ -191,7 +194,7 @@ priv fn run(command: Vec<str>, description: str) -> u8 needs { World } fails { F
     }
     print(patience_text(job))?
     match watch(job, false)? {
-        .PossiblyStuck => { print(stuck_text(id))?; return 0 },
+        .PossiblyStuck => { print(stuck_text(id))?; return GAVE_UP },
         .LeftAlone => { print("\nJob $id continues running in background\n${next_steps(id)}")?; return 0 },
         .Finished => {},
     }
@@ -226,7 +229,7 @@ priv fn await_job(id: str) -> u8 needs { World } fails { Failure } {
     if job.status == "running" {
         print("Awaiting job $id: $command\n${patience_text(job)}")?
         match watch(job, true)? {
-            .PossiblyStuck => { print(stuck_text(id))?; return 0 },
+            .PossiblyStuck => { print(stuck_text(id))?; return GAVE_UP },
             .LeftAlone => { print("\nJob $id continues running in background\n")?; return 0 },
             .Finished => job = settled(c, job)?,
         }
