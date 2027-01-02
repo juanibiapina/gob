@@ -11,7 +11,7 @@ load 'test_helper'
 
   run "$JOB_CLI" runs "$job_id"
   assert_success
-  assert_output --partial "(killed)"
+  assert_output --partial "(unknown)"
   run kill -0 "$pid"
   assert_failure
   run kill -0 -- "-$pid"

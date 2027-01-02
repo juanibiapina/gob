@@ -127,7 +127,7 @@ FROM jobs
         })
     }
     let runs = s.db.query("""
-SELECT id, job_id, pid, exit_code, stdout_path, stderr_path, started_at, stopped_at, interrupted FROM runs
+SELECT id, job_id, pid, exit_code, stdout_path, stderr_path, started_at, stopped_at, interrupted, signal FROM runs
 """)?
     for i in 0..runs.len() {
         let .Some(at) = place.get_cloned(text(runs, i, 1)) else { continue }
@@ -138,7 +138,7 @@ SELECT id, job_id, pid, exit_code, stdout_path, stderr_path, started_at, stopped
                 stderr_path: text(runs, i, 5), started
             }
             ended: if is_null(runs, i, 7) { started } else { stamp(runs, i, 7)? }
-            exit: if is_null(runs, i, 3) { .Killed } else { .Code((count(runs, i, 3) & 0xFF).to_u8()) }
+            exit: if !is_null(runs, i, 3) { .Code((count(runs, i, 3) & 0xFF).to_u8()) } else if !is_null(runs, i, 9) { .Signal((count(runs, i, 9) & 0x7F).to_u8()) } else { .Lost }
             ending: if is_null(runs, i, 8) { .Unrecorded } else if whole(runs, i, 8) != 0 { .Interrupted } else { .Natural }
         })
     }
@@ -244,12 +244,14 @@ VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0)
 }
 
 priv fn finish_run(mut s: Store, run: gob.core.EndedRun) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let exit: bsqlite.OwnedVal = match run.exit { .Code(code) => .Int(code.to_i64()), .Killed => .Null }
+    let (code, signal): (bsqlite.OwnedVal, bsqlite.OwnedVal) = match run.exit {
+        .Code(n) => (.Int(n.to_i64()), .Null), .Signal(n) => (.Null, .Int(n.to_i64())), .Lost => (.Null, .Null),
+    }
     let interrupted: bsqlite.OwnedVal = match run.ending {
         .Natural => .bool(false), .Interrupted => .bool(true), .Unrecorded => .Null,
     }
     let _ = s.db.exec_params(
-        "UPDATE runs SET status = 'stopped', exit_code = ?, stopped_at = ?, interrupted = ? WHERE id = ?",
-        [exit, .text(run.ended.text()), interrupted, .text(run.info.id)],
+        "UPDATE runs SET status = 'stopped', exit_code = ?, signal = ?, stopped_at = ?, interrupted = ? WHERE id = ?",
+        [code, signal, .text(run.ended.text()), interrupted, .text(run.info.id)],
     )?
 }

@@ -68,6 +68,7 @@ ALTER TABLE jobs DROP COLUMN total_duration_ms;
 """ },
         Migration { version: 4, sql: "ALTER TABLE jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;" },
         Migration { version: 5, sql: "ALTER TABLE runs ADD COLUMN interrupted INTEGER;" },
+        Migration { version: 6, sql: "ALTER TABLE runs ADD COLUMN signal INTEGER;" },
     ]
 }
 

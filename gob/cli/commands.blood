@@ -112,22 +112,35 @@ priv fn complete(words: Vec<str>) needs { World } fails { Failure } {
     print(if offer.files { ":0\n" } else { ":4\n" })?
 }
 
-/// A signal by name, with or without SIG and in any case, or by number. Numbers differ between
-/// systems for the ones above 9.
+/// The signals gob knows by name. Some numbers differ between systems.
+priv fn signals() -> Vec<(str, i32)> {
+    let linux = std.os.target() is .Linux
+    [
+        ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("FPE", 8), ("KILL", 9), ("SEGV", 11),
+        ("PIPE", 13), ("ALRM", 14), ("TERM", 15), ("XCPU", 24), ("XFSZ", 25),
+        ("BUS", if linux { 7 } else { 10 }),
+        ("SYS", if linux { 31 } else { 12 }),
+        ("USR1", if linux { 10 } else { 30 }),
+        ("USR2", if linux { 12 } else { 31 }),
+        ("CHLD", if linux { 17 } else { 20 }),
+        ("CONT", if linux { 18 } else { 19 }),
+        ("STOP", if linux { 19 } else { 17 }),
+    ]
+}
+
+/// `SIGTERM`, or `signal 99` for one without a name here.
+pub fn signal_name(number: u8) -> str {
+    for (name, n) in signals() { if n == number.to_i32() { return "SIG$name" } }
+    "signal $number"
+}
+
+/// A signal by name, with or without SIG and in any case, or by number.
 pub fn signal_number(name: str) -> Option<i32> {
     if (try std.num.parse_i64(name)).ok() is .Some(n) { return if n >= 0 && n < 128 { .Some(n.to_i32()) } else { .None } }
     let upper = std.text.ascii_upper_str(name)
     let bare = if upper.starts_with("SIG") { upper[3..upper.len()].clone() } else { upper }
-    let linux = std.os.target() is .Linux
-    .Some(match bare {
-        "HUP" => 1, "INT" => 2, "QUIT" => 3, "TRAP" => 5, "ABRT" => 6, "KILL" => 9, "PIPE" => 13, "ALRM" => 14, "TERM" => 15,
-        "USR1" => if linux { 10 } else { 30 },
-        "USR2" => if linux { 12 } else { 31 },
-        "CHLD" => if linux { 17 } else { 20 },
-        "CONT" => if linux { 18 } else { 19 },
-        "STOP" => if linux { 19 } else { 17 },
-        _ => return .None,
-    })
+    for (known, n) in signals() { if known == bare { return .Some(n) } }
+    .None
 }
 
 /// Asks the daemon to run a command here, unless the project blocks it.
@@ -169,6 +182,12 @@ priv const GAVE_UP: u8 = 124
 /// What they exit with when a signal made them stop waiting, as shells report it.
 priv fn signalled(signal: std.sys.Signal) -> u8 { if signal is .Int { 130 } else { 143 } }
 
+/// What `run` and `await` exit with for a job that is over. A job killed by a signal has no exit
+/// code, and gets the one shells give it. Nobody knows how a lost job ended, so it is no success.
+pub fn exit_status(job: gob.core.JobView) -> u8 {
+    job.exit_code ?? match job.signal { .Some(number) => 128 + number, .None => 1 }
+}
+
 priv fn stuck_text(id: str) -> str {
     let out = "\nJob $id possibly stuck (no output for 1m)\n  gob stdout $id   # check current output\n"
     out.push("  gob await $id    # continue waiting with output\n  gob stop $id     # stop the job\n")
@@ -207,7 +226,7 @@ priv fn run(command: Vec<str>, description: str) -> u8 needs { World } fails { F
     if done.exit_code == .Some(0) {
         print("  gob stdout $id   # view stdout\n  gob stderr $id   # view stderr\n  gob logs $id     # view both\n")?
     }
-    done.exit_code ?? 0
+    exit_status(done)
 }
 
 /// The job once the daemon has recorded the end of the run we watched.
@@ -241,7 +260,7 @@ priv fn await_job(id: str) -> u8 needs { World } fails { Failure } {
         print_logs(job, true)?
     }
     print(summary(job))?
-    job.exit_code ?? 0
+    exit_status(job)
 }
 
 /// Follows a run that `start -f` or `restart -f` just began.
@@ -261,7 +280,10 @@ priv fn summary(job: gob.core.JobView) -> str {
     if began is .Some(a) { if ended is .Some(b) { out.push("  Duration:  ${gob.core.duration_text(a.until(b))}\n") } }
     out.push(match job.exit_code {
         .Some(code) => "  Exit code: $code\n",
-        .None => "  Exit code: unknown (killed by signal)\n",
+        .None => match job.signal {
+            .Some(number) => "  Exit code: none (killed by ${signal_name(number)})\n",
+            .None => "  Exit code: unknown\n",
+        },
     })
     out
 }
@@ -361,7 +383,11 @@ priv fn announce(event: gob.core.Event, mut running: Map<str, gob.core.JobView>,
         .JobStopped => if running.remove(job.id) is .Some(_) {
             // What it said last comes before the news that it is gone.
             print_bytes(f.read(false).view_of())?
-            print(gob_line("process stopped: $what${match job.exit_code { .Some(code) => " exit: $code", .None => "" }}"))?
+            let how = match job.exit_code {
+                .Some(code) => " exit: $code",
+                .None => match job.signal { .Some(number) => " killed by ${signal_name(number)}", .None => "" },
+            }
+            print(gob_line("process stopped: $what$how"))?
             if running.len() == 0 { print(gob_line("all processes stopped"))? }
         },
         _ => {},
@@ -428,7 +454,7 @@ priv fn runs(id: str, json: bool) needs { World } fails { Failure } {
             "stopping" => ("stopping", "…"),
             _ => (gob.core.duration_text(r.duration_ms), match r.exit_code {
                 .Some(code) => if code == 0 { "✓ (0)" } else { "✗ ($code)" },
-                .None => "✗ (killed)",
+                .None => match r.signal { .Some(number) => "✗ (${signal_name(number)})", .None => "✗ (unknown)" },
             }),
         }
         print("${r.id}  ${cell(gob.core.ago_text(since_ms(r.started_at)), 12)}  ${cell(duration, 10)}  $status\n")?

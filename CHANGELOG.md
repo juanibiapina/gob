@@ -7,12 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Show which signal killed a job in `gob run`, `gob await`, `gob runs`, `gob logs -f` and the JSON output.
+
 ### Changed
 
 - Give stderr most of the height in the TUI when stdout has little or no output.
 - Scroll the larger log with `J`/`K` from any panel in the TUI.
 - `gob run` and `gob await` exit with 124 instead of 0 when a job is possibly stuck.
 - `gob run` and `gob await` exit with 130 on Ctrl+C and 143 on SIGTERM instead of 0.
+- `gob run` and `gob await` exit with 128 plus the signal number instead of 0 when a signal killed the job.
 
 ## [4.0.1] - 2026-12-30
 

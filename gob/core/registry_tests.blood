@@ -93,7 +93,7 @@ priv fn act(mut r: Registry, mut s: Shadow, mut t: std.Tape, step: i64) -> bool 
         },
         4 => { let _ = try r.stop(id, now, mut fx) },
         5 => { let _ = try r.signal(id, now, mut fx) },
-        6 => { let _ = r.advance(run_id, .Exited(if t.bool() { .Code(0) } else { .Killed }), now, mut fx) },
+        6 => { let _ = r.advance(run_id, .Exited(if t.bool() { .Code(0) } else { .Signal(9) }), now, mut fx) },
         7 => { let _ = r.advance(run_id, .TreeGone, now, mut fx) },
         8 => { let _ = r.advance(run_id, .TreeSurvived("still there"), now, mut fx) },
         9 => { let _ = try r.remove(id, mut fx) },
@@ -137,7 +137,7 @@ test "subscribers hear a run's life in order" {
     assert r.view(id)?.status == "stopping"
     let _ = r.advance(run_id, .TreeSurvived("process tree has 1 surviving processes"), now_at(20), mut fx)
     assert r.view(id)?.stop_error == "process tree has 1 surviving processes"
-    let _ = r.advance(run_id, .Exited(.Killed), now_at(30), mut fx)
+    let _ = r.advance(run_id, .Exited(.Signal(9)), now_at(30), mut fx)
     assert r.view(id)?.status == "stopping"
     let _ = r.advance(run_id, .TreeGone, now_at(40), mut fx)
     assert r.stop_progress(run_id) == .Stopped

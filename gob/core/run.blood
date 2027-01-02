@@ -4,8 +4,10 @@ namespace gob.core
 @derive(Copy, Eq, Show)
 pub enum Exit {
     Code(u8)
-    /// Killed by a signal, or lost with the daemon that was watching it.
-    Killed
+    /// Killed by the signal with this number.
+    Signal(u8)
+    /// Lost with the daemon that was watching it, or killed before gob recorded signals.
+    Lost
 }
 
 /// Who ended a run.

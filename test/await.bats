@@ -181,3 +181,23 @@ EOF
 
   assert_equal "$("$JOB_CLI" list --json | jq '[.[] | select(.status == "running")] | length')" 3
 }
+
+@test "a job killed by a signal is no success, and gob says which signal it was" {
+  run "$JOB_CLI" run -- sh -c 'kill -SEGV $$'
+  assert_equal "$status" 139
+  assert_output --partial "killed by SIGSEGV"
+
+  "$JOB_CLI" add sleep 300
+  local job_id=$(get_job_field id)
+  "$JOB_CLI" stop "$job_id"
+
+  # Also by a daemon that has it from the database.
+  "$JOB_CLI" shutdown
+  run "$JOB_CLI" await "$job_id"
+  assert_equal "$status" 143
+  assert_output --partial "killed by SIGTERM"
+
+  run "$JOB_CLI" runs "$job_id"
+  assert_output --partial "✗ (SIGTERM)"
+  assert_equal "$("$JOB_CLI" runs "$job_id" --json | jq '.[0].signal')" 15
+}

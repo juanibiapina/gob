@@ -76,6 +76,9 @@ pub struct JobView {
     pub stderr_path: str
     @std.Json(omit_empty: true)
     pub exit_code: Option<u8> = .None
+    /// The number of the signal that killed it.
+    @std.Json(omit_empty: true)
+    pub signal: Option<u8> = .None
     @std.Json(omit_empty: true)
     pub ports: Vec<Port> = []
     pub run_count: u64
@@ -102,6 +105,8 @@ pub struct RunView {
     pub status: str
     @std.Json(omit_empty: true)
     pub exit_code: Option<u8> = .None
+    @std.Json(omit_empty: true)
+    pub signal: Option<u8> = .None
     pub stdout_path: str
     pub stderr_path: str
     pub started_at: str
@@ -111,7 +116,11 @@ pub struct RunView {
 }
 
 priv fn exit_code(exit: Exit) -> Option<u8> {
-    match exit { .Code(code) => .Some(code), .Killed => .None }
+    match exit { .Code(code) => .Some(code), .Signal(_) | .Lost => .None }
+}
+
+priv fn exit_signal(exit: Exit) -> Option<u8> {
+    match exit { .Signal(number) => .Some(number), .Code(_) | .Lost => .None }
 }
 
 pub fn Job.view(j: Job) -> JobView {
@@ -141,6 +150,7 @@ pub fn Job.view(j: Job) -> JobView {
             let last = j.history[j.history.len() - 1]
             v.stopped_at = last.ended.text()
             v.exit_code = exit_code(last.exit)
+            v.signal = exit_signal(last.exit)
         },
     }
     v
@@ -157,7 +167,7 @@ pub fn ActiveRun.view(r: ActiveRun, job_id: str, now: Stamp) -> RunView {
 pub fn EndedRun.view(r: EndedRun, job_id: str) -> RunView {
     RunView {
         id: r.info.id.clone(), job_id: job_id.clone(), pid: r.info.pid, status: "stopped"
-        exit_code: exit_code(r.exit), stdout_path: r.info.stdout_path.clone(), stderr_path: r.info.stderr_path.clone()
+        exit_code: exit_code(r.exit), signal: exit_signal(r.exit), stdout_path: r.info.stdout_path.clone(), stderr_path: r.info.stderr_path.clone()
         started_at: r.info.started.text(), stopped_at: r.ended.text(), duration_ms: r.duration_ms()
     }
 }

@@ -381,7 +381,8 @@ pub fn Daemon.collect(mut d: Daemon, i: u64, mut fx: Vec<gob.core.Effect>) needs
             }
             let exit: gob.core.Exit = match (try std.sys.IoChild.wait(move io)).ok() {
                 .Some(.Code { code }) => .Code(code),
-                .Some(.Signal { .. }) | .Some(.Unknown) | .None => .Killed,
+                .Some(.Signal { number }) => .Signal(number),
+                .Some(.Unknown) | .None => .Lost,
             }
             let _ = d.jobs.advance(d.children[i].run_id, .Exited(exit), now(), mut fx)
         },

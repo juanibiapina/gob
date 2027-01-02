@@ -8,7 +8,7 @@ pub fn EndedRun.outcome(r: EndedRun) -> Outcome {
     if r.ending is .Interrupted { return .Uncounted }
     match r.exit {
         .Code(code) => if code == 0 { .Success } else { .Failure },
-        .Killed => .Uncounted,
+        .Signal(_) | .Lost => .Uncounted,
     }
 }
 
@@ -116,7 +116,7 @@ priv enum Sample { Ignored, Finished, Censored }
 priv fn sample_of(run: EndedRun) -> Sample {
     if run.ending is .Interrupted { return .Censored }
     match run.exit {
-        .Killed => .Censored,
+        .Signal(_) | .Lost => .Censored,
         .Code(code) => match code {
             129 | 130 | 137 | 143 => .Censored,
             0 => if run.ending is .Unrecorded { .Ignored } else { .Finished },

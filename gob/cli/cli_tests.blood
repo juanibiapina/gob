@@ -70,6 +70,8 @@ test "signals go by name in any form or by number" {
     assert signal_number("sighup") == .Some(1)
     assert signal_number("9") == .Some(9)
     assert signal_number("NOPE") is .None
+    assert signal_name(15) == "SIGTERM"
+    assert signal_name(99) == "signal 99"
     assert signal_number("-1") is .None
 }
 

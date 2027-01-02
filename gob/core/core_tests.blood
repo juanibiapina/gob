@@ -14,7 +14,7 @@ priv fn ended(n: i64, ms: i64, exit: Exit, ending: Ending) -> EndedRun {
 }
 
 priv fn draw_ended(mut t: std.Tape, n: i64) -> EndedRun {
-    let exit: Exit = if t.pick(5) == 0 { .Killed } else { .Code([0u8, 0, 1, 130, 143][t.pick(5)]) }
+    let exit: Exit = if t.pick(5) == 0 { if t.bool() { .Signal(15) } else { .Lost } } else { .Code([0u8, 0, 1, 130, 143][t.pick(5)]) }
     let ending: Ending = match t.pick(4) { 0 => .Interrupted, 1 => .Unrecorded, _ => .Natural }
     ended(n, t.pick(90_000).to_i64(), exit, ending)
 }
@@ -49,13 +49,13 @@ test "durations read the way people say them" {
 test "a job that finishes has an estimate, one that is always stopped has none" {
     let finishing = [ended(i, 1_000, .Code(0), .Natural) for i in 1i64..4]
     assert estimate(finishing) == .Some(Estimate { typical_ms: 1_000, upper_ms: 1_000 })
-    let stopped = [ended(i, 1_000, .Killed, .Interrupted) for i in 1i64..4]
+    let stopped = [ended(i, 1_000, .Signal(15), .Interrupted) for i in 1i64..4]
     assert estimate(stopped) is .None
     assert estimate([]) is .None
 }
 
 test "runs cut short push the estimate up, and failures say nothing" {
-    let runs: Vec<EndedRun> = [ended(1, 1_000, .Code(0), .Natural), ended(2, 5_000, .Killed, .Interrupted), ended(3, 9_000, .Code(0), .Natural)]
+    let runs: Vec<EndedRun> = [ended(1, 1_000, .Code(0), .Natural), ended(2, 5_000, .Signal(15), .Interrupted), ended(3, 9_000, .Code(0), .Natural)]
     let e = estimate(runs) ?? Estimate { typical_ms: 0, upper_ms: 0 }
     assert e.typical_ms == 9_000
     runs.push(ended(4, 10, .Code(1), .Natural))

@@ -8,7 +8,7 @@ priv fn save(mut s: Store, r: gob.core.Registry, mut fx: Vec<gob.core.Effect>) n
     fx.clear()
 }
 
-/// A daemon's day: two commands, one with awkward text, run and ended in different ways.
+/// A daemon's day: three commands, one with awkward text, run and ended in different ways.
 priv fn one_day(path: str, workdir: str) -> gob.core.Registry
     needs { std.sys.Fs, std.sys.Clock }
     fails { Error, gob.core.Refusal, NotFound }
@@ -19,7 +19,7 @@ priv fn one_day(path: str, workdir: str) -> gob.core.Registry
     s.mark_started()?
     let r = gob.core.Registry.new("/logs", s.load()?)
     let fx: Vec<gob.core.Effect> = []
-    for (word, exit) in [("it's \"quoted\" \u{e9}", gob.core.Exit.Code(0)), ("b", gob.core.Exit.Killed)] {
+    for (word, exit) in [("it's \"quoted\" \u{e9}", gob.core.Exit.Code(0)), ("b", gob.core.Exit.Signal(9)), ("c", gob.core.Exit.Lost)] {
         let added = r.add(["echo", word.clone()], workdir, "about $word", false, at(0), 7, mut fx)?
         let .Start(launch) = move added else { fail NotFound {} }
         let id = r.launched(move launch, 99, at(5), mut fx)?
@@ -41,7 +41,7 @@ test "what a daemon saved is what the next one loads" {
         assert !again.was_clean_shutdown()?
         let loaded = gob.core.Registry.new("/logs", again.load()?)
         assert loaded.list("") == r.list("")
-        assert loaded.len() == 2
+        assert loaded.len() == 3
     }
 }
 
@@ -59,7 +59,7 @@ test "a run left running is found and closed" {
         assert s.orphans()? == [Orphan { run_id: "$id-1", pid: 99, started: at(5) }]
         s.mark_lost("$id-1", at(50))?
         assert s.orphans()?.len() == 0
-        assert s.load()?[0].history[0].exit == .Killed
+        assert s.load()?[0].history[0].exit == .Lost
     }
 }
 
