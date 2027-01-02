@@ -142,3 +142,42 @@ load 'test_helper'
   assert_success
   assert_output --partial "Awaiting job"
 }
+
+# Runs gob with the given arguments, sends it a signal once it waits for the job, and exits as it does.
+interrupt() {
+  python3 - "$JOB_CLI" "$@" <<'EOF'
+import signal, subprocess, sys, time
+cli, name, *args = sys.argv[1:]
+p = subprocess.Popen([cli, *args], stdout=subprocess.PIPE, text=True)
+for line in p.stdout:
+    print(line, end="")
+    # Printed by the job itself, or last before gob run waits in silence.
+    if "waiting" in line or args[0] == "run" and "Stuck detection" in line:
+        break
+time.sleep(0.5)
+p.send_signal(getattr(signal, name))
+print(p.stdout.read(), end="")
+sys.exit(p.wait(10))
+EOF
+}
+
+@test "await and run say which signal ended the waiting, and leave the job running" {
+  "$JOB_CLI" add -- sh -c "echo waiting; sleep 300"
+  local job_id=$(get_job_field id)
+
+  run interrupt SIGINT await "$job_id"
+  assert_equal "$status" 130
+  assert_output --partial "continues running in background"
+
+  run interrupt SIGTERM await "$job_id"
+  assert_equal "$status" 143
+
+  run interrupt SIGINT run sleep 301
+  assert_equal "$status" 130
+  assert_output --partial "continues running in background"
+
+  run interrupt SIGTERM run sleep 302
+  assert_equal "$status" 143
+
+  assert_equal "$("$JOB_CLI" list --json | jq '[.[] | select(.status == "running")] | length')" 3
+}

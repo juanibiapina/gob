@@ -166,6 +166,9 @@ priv fn patience_text(job: gob.core.JobView) -> str {
 /// What `run` and `await` exit with when they stop waiting for a job that still runs, as `timeout` does.
 priv const GAVE_UP: u8 = 124
 
+/// What they exit with when a signal made them stop waiting, as shells report it.
+priv fn signalled(signal: std.sys.Signal) -> u8 { if signal is .Int { 130 } else { 143 } }
+
 priv fn stuck_text(id: str) -> str {
     let out = "\nJob $id possibly stuck (no output for 1m)\n  gob stdout $id   # check current output\n"
     out.push("  gob await $id    # continue waiting with output\n  gob stop $id     # stop the job\n")
@@ -195,7 +198,7 @@ priv fn run(command: Vec<str>, description: str) -> u8 needs { World } fails { F
     print(patience_text(job))?
     match watch(job, false)? {
         .PossiblyStuck => { print(stuck_text(id))?; return GAVE_UP },
-        .LeftAlone => { print("\nJob $id continues running in background\n${next_steps(id)}")?; return 0 },
+        .LeftAlone(signal) => { print("\nJob $id continues running in background\n${next_steps(id)}")?; return signalled(signal) },
         .Finished => {},
     }
     let done = settled(c, job)?
@@ -230,7 +233,7 @@ priv fn await_job(id: str) -> u8 needs { World } fails { Failure } {
         print("Awaiting job $id: $command\n${patience_text(job)}")?
         match watch(job, true)? {
             .PossiblyStuck => { print(stuck_text(id))?; return GAVE_UP },
-            .LeftAlone => { print("\nJob $id continues running in background\n")?; return 0 },
+            .LeftAlone(signal) => { print("\nJob $id continues running in background\n")?; return signalled(signal) },
             .Finished => job = settled(c, job)?,
         }
     } else {
@@ -247,7 +250,7 @@ priv fn follow_run(job: gob.core.JobView) needs { World } fails { Failure } {
     print(match watch(job, true)? {
         .PossiblyStuck => stuck_text(job.id),
         .Finished => "\nJob ${job.id} completed\n",
-        .LeftAlone => "\nJob ${job.id} continues running in background\n",
+        .LeftAlone(_) => "\nJob ${job.id} continues running in background\n",
     })?
 }
 

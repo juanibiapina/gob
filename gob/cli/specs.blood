@@ -96,6 +96,7 @@ Output:
 Exit codes:
   Exits with the job's exit code (0 if successful, non-zero otherwise).
   Exits with 124 if the job is possibly stuck. It is still running.
+  Exits with 130 on Ctrl+C and 143 on SIGTERM. The job is still running.
   Exits with 1 if there's an error (job not found, connection failed).
 """
         },
@@ -447,6 +448,7 @@ Output:
 Exit codes:
   Exits with the job's exit code (0 if successful, non-zero otherwise).
   Exits with 124 if the job is possibly stuck. It is still running.
+  Exits with 130 on Ctrl+C and 143 on SIGTERM. The job is still running.
   Exits with 1 if there's an error (missing command, failed to start).
 """
         },

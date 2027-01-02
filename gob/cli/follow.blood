@@ -70,8 +70,8 @@ pub enum Watched {
     Finished
     /// Ran longer than such runs do and said nothing for a while.
     PossiblyStuck
-    /// The user pressed Ctrl-C; the job goes on.
-    LeftAlone
+    /// This signal told us to stop waiting; the job goes on.
+    LeftAlone(std.sys.Signal)
 }
 
 /// How long a run may take before silence makes it suspicious.
@@ -154,6 +154,6 @@ pub fn watch(job: gob.core.JobView, show: bool) -> Watched
         if begin.elapsed_ms() > patience && quiet.elapsed_ms() > SILENCE_MS { return .PossiblyStuck }
         bell.wait()
         let got = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }
-        if got is .Some(_) { return .LeftAlone }
+        if got is .Some(signal) { return .LeftAlone(signal) }
     }
 }
